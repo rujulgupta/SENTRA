@@ -30,18 +30,19 @@ def test_coerce_text_handles_lists():
 
 
 def test_analyze_finding_raises_when_unconfigured(monkeypatch):
+    monkeypatch.setattr(ai_analyzer.config, "AI_PROVIDER", "cloud_only")
     monkeypatch.setattr(ai_analyzer.config, "GEMINI_API_KEY", "")
     monkeypatch.setattr(ai_analyzer, "_client", None)
     finding = {
         "id": "TEST-1",
-        "title": "Open Port 80",
+        "title": "Potentially Sensitive Service Exposed (MySQL on Port 3306)",
         "source_scanner": "Nmap",
         "host": "example.com",
-        "port": "80",
-        "evidence": "80/tcp open http",
-        "original_severity": "Informational",
-        "sentra_priority": "Informational",
-        "priority_reason": "Standard web port",
+        "port": "3306",
+        "evidence": "3306/tcp open mysql MySQL 8.0",
+        "original_severity": "Medium",
+        "sentra_priority": "High",
+        "priority_reason": "Database exposure",
     }
     with pytest.raises(ai_analyzer.AIProviderUnavailableError, match="not configured"):
         ai_analyzer.analyze_finding_with_ai(finding)
@@ -79,9 +80,9 @@ def test_rate_limit_backoff_and_daily_quota_failover(monkeypatch):
             return SimpleNamespace(text='{"explanation": "OK", "impact": "Low", "remediation": "Fix"}')
 
     fake_client = SimpleNamespace(models=FakeModels())
-    text, used_model = ai_analyzer._generate_with_backoff(fake_client, "test prompt")
-    assert used_model == "gemini-3.5-flash-lite"
-    assert '"explanation": "OK"' in text
+    res = ai_analyzer._generate_with_backoff(fake_client, "test prompt")
+    assert res["model"] == "gemini-3.5-flash-lite"
+    assert '"explanation": "OK"' in res["text"]
     # Daily quota failover happened immediately without sleeping 18h; temporary 429 slept 2.0s
     assert sleeps == [2.0]
     assert "gemini-3.5-flash" in ai_analyzer._exhausted_models_until
@@ -129,31 +130,50 @@ def test_batch_analysis_and_caching(monkeypatch):
     database.insert_findings([f1, f2, f3])
 
     api_calls = []
+    monkeypatch.setattr(ai_analyzer.config, "AI_PROVIDER", "cloud_only")
     monkeypatch.setattr(ai_analyzer.config, "GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(ai_analyzer, "_exhausted_models_until", {})
 
     def fake_generate(client, prompt):
         api_calls.append(prompt)
-        return json.dumps({
-            "SNT-CACHE-F1": {
-                "explanation": "Cached explanation",
-                "impact": "Local only",
-                "reason_for_priority": "Medium local",
-                "remediation": "Bind to 127.0.0.1",
-                "verification_guidance": "Verify port binding",
-                "confidence": 0.9,
-                "next_action": "HUMAN_VERIFICATION_REQUIRED",
-            },
-            "SNT-CACHE-F3": {
-                "explanation": "Batch item 2 explanation",
-                "impact": "Local only",
-                "reason_for_priority": "Medium local",
-                "remediation": "Restrict port 9998",
-                "verification_guidance": "Verify port 9998",
-                "confidence": 0.85,
-                "next_action": "HUMAN_VERIFICATION_REQUIRED",
-            }
-        }), "gemini-3.5-flash-lite"
+        return {
+            "text": json.dumps({
+                "SNT-CACHE-F1": {
+                    "explanation": "Cached explanation for MySQL port 9999.",
+                    "impact": "Local-only service unless bound externally.",
+                    "reason_for_priority": "Medium local priority.",
+                    "evidence_sufficient": True,
+                    "missing_information": "",
+                    "human_review_needed": True,
+                    "can_resolve_from_existing_evidence": False,
+                    "remediation_ready": True,
+                    "decision": "REQUEST_HUMAN_REVIEW",
+                    "decision_reason": "Verify bind-address.",
+                    "remediation": "Bind service to 127.0.0.1.",
+                    "verification_guidance": "Verify port binding.",
+                    "confidence": 0.9,
+                },
+                "SNT-CACHE-F3": {
+                    "explanation": "Batch item 2 explanation for port 9998.",
+                    "impact": "Local-only service unless bound externally.",
+                    "reason_for_priority": "Medium local priority.",
+                    "evidence_sufficient": True,
+                    "missing_information": "",
+                    "human_review_needed": True,
+                    "can_resolve_from_existing_evidence": False,
+                    "remediation_ready": True,
+                    "decision": "REQUEST_HUMAN_REVIEW",
+                    "decision_reason": "Verify bind-address.",
+                    "remediation": "Restrict port 9998 access.",
+                    "verification_guidance": "Verify port 9998.",
+                    "confidence": 0.85,
+                }
+            }),
+            "model": "gemini-3.5-flash-lite",
+            "input_tokens": 180,
+            "output_tokens": 110,
+            "response_time_ms": 350,
+        }
 
     monkeypatch.setattr(ai_analyzer, "get_gemini_client", lambda: object())
     monkeypatch.setattr(ai_analyzer, "_generate_with_backoff", fake_generate)
@@ -161,13 +181,13 @@ def test_batch_analysis_and_caching(monkeypatch):
     try:
         # First call batches f1 and f3 into ONE Gemini API request
         res1 = ai_analyzer.analyze_findings_batch_with_ai([f1, f3])
-        assert res1["SNT-CACHE-F1"]["explanation"] == "Cached explanation"
-        assert res1["SNT-CACHE-F3"]["explanation"] == "Batch item 2 explanation"
+        assert res1["SNT-CACHE-F1"]["explanation"] == "Cached explanation for MySQL port 9999."
+        assert res1["SNT-CACHE-F3"]["explanation"] == "Batch item 2 explanation for port 9998."
         assert len(api_calls) == 1
 
         # Second call for identical finding f2 reuses cache with ZERO extra Gemini API calls
         res2 = ai_analyzer.analyze_findings_batch_with_ai([f2])
-        assert res2["SNT-CACHE-F2"]["explanation"] == "Cached explanation"
+        assert res2["SNT-CACHE-F2"]["explanation"] == "Cached explanation for MySQL port 9999."
         assert len(api_calls) == 1
     finally:
         database.delete_assessment(aid)
@@ -213,42 +233,18 @@ def test_insufficient_evidence_guardrail_and_decision_history(monkeypatch):
     }
     database.insert_findings([weak_finding])
 
-    monkeypatch.setattr(ai_analyzer.config, "GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(ai_analyzer, "get_gemini_client", lambda: object())
-    monkeypatch.setattr(
-        ai_analyzer,
-        "_generate_with_backoff",
-        lambda client, prompt: (
-            json.dumps({
-                "explanation": "Scanner flagged a potential issue, but evidence payload is empty.",
-                "impact": "Unclear until verified.",
-                "reason_for_priority": "Medium pending verification.",
-                "evidence_sufficient": True,
-                "missing_information": "HTTP response header or config excerpt.",
-                "human_review_needed": True,
-                "can_resolve_from_existing_evidence": False,
-                "remediation_ready": True,
-                "decision": "RECOMMEND_REMEDIATION",
-                "decision_reason": "Attempting remediation despite missing evidence.",
-                "remediation": "Check headers.",
-                "verification_guidance": "Verify manually.",
-                "confidence": 0.6,
-            }),
-            "gemini-3.5-flash-lite",
-        ),
-    )
-
     try:
         res = ai_analyzer.analyze_finding_with_ai(weak_finding, force_refresh=True)
-        # Guardrail overrides RECOMMEND_REMEDIATION -> INSUFFICIENT_EVIDENCE when evidence is empty/incomplete
+        # Deterministic Route A catches missing/incomplete evidence -> INSUFFICIENT_EVIDENCE with 0 LLM tokens
         assert res["evidence_sufficient"] is False
         assert res["remediation_ready"] is False
         assert res["decision"] == "INSUFFICIENT_EVIDENCE"
-        assert "HTTP response header" in res["missing_information"]
+        assert res["processing_status"] == "DETERMINISTIC"
+        assert res["missing_information"] != ""
 
         history = database.get_decision_history("SNT-INSUFF-F1")
         assert len(history) == 1
         assert history[0]["decision"] == "INSUFFICIENT_EVIDENCE"
-        assert history[0]["additional_info_required"] == "HTTP response header or config excerpt."
+        assert history[0]["additional_info_required"] != ""
     finally:
         database.delete_assessment(aid)

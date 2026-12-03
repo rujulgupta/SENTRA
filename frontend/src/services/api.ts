@@ -12,7 +12,70 @@ export interface HealthStatus {
   status: string;
   ai_configured: boolean;
   ai_model: string;
+  ai_provider?: string;
+  ai_routing_strategy?: string;
+  local_ai_available?: boolean;
+  local_ai_model?: string;
+  local_ai_status?: string;
+  cloud_ai_status?: string;
+  pending_ai_analyses?: number;
   scanners: ScannerHealthItem[];
+}
+
+export interface AIResourceMetrics {
+  engine: {
+    mode: string;
+    routing_strategy: string;
+    local_ai_available: boolean;
+    local_model: string;
+    local_status: string;
+    installed_local_models: string[];
+    cloud_configured: boolean;
+    cloud_model: string;
+    cloud_status: string;
+  };
+  metrics: {
+    total_findings_analyzed: number;
+    unique_findings_analyzed?: number;
+    unique_assessments_tracked?: number;
+    total_metric_events: number;
+    unique_findings_in_metrics?: number;
+    repeated_processing_events?: number;
+    deterministic_findings: number;
+    local_completed_findings: number;
+    cloud_corrected_findings: number;
+    full_cloud_findings: number;
+    cache_hits: number;
+    local_requests: number;
+    gemini_requests: number;
+    cloud_logical_operations?: number;
+    gemini_api_attempts?: number;
+    gemini_successful_requests?: number;
+    gemini_failed_requests?: number;
+    gemini_retry_attempts?: number;
+    gemini_failover_events?: number;
+    failed_requests_may_consume_quota?: boolean;
+    gemini_input_tokens: number;
+    gemini_output_tokens: number;
+    gemini_total_tokens?: number;
+    ollama_prompt_tokens: number;
+    ollama_eval_tokens: number;
+    ollama_total_tokens?: number;
+    avg_response_time_ms: number;
+    validation_failures: number;
+    total_sections_evaluated?: number;
+    deterministic_sections?: number;
+    fresh_local_accepted_sections?: number;
+    local_accepted_sections?: number;
+    cloud_corrected_sections: number;
+    cloud_generated_sections?: number;
+    cached_reused_sections?: number;
+    local_section_acceptance_rate?: number;
+    cloud_section_correction_rate?: number;
+    pending_analyses: number;
+    human_review_required: number;
+    sdk_retry_measurement_note?: string;
+  };
 }
 
 export interface ActivityLog {
@@ -73,10 +136,25 @@ export interface AIAnalysis {
   next_action: string;
   decision?: string;
   evidence_sufficient?: boolean;
+  evidence_sufficient_for_remediation?: boolean;
+  evidence_sufficient_for_confirmation?: boolean;
   missing_information?: string;
   human_review_needed?: boolean;
   can_resolve_from_existing_evidence?: boolean;
   remediation_ready?: boolean;
+  processing_status?: string;
+  provider_used?: string;
+  section_metadata?: Record<string, {
+    status: string;
+    provider: string;
+    model: string;
+    cached?: boolean;
+    cloud_corrected?: boolean;
+    rejection_reason?: string;
+    human_review_required?: boolean;
+  }>;
+  cloud_corrected?: boolean;
+  pending_cloud_sections?: string[];
   model_used: string;
   created_at: string;
   trusted_references?: string[];
@@ -214,8 +292,9 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  // Health
+  // Health & AI Engine Metrics
   getHealth: () => request<HealthStatus>("/health"),
+  getAIMetrics: () => request<AIResourceMetrics>("/ai/metrics"),
 
   // Stats
   getStatsOverview: () => request<OverviewStats>("/stats/overview"),

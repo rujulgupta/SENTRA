@@ -7,6 +7,7 @@ import {
   type HealthStatus,
   type AssessmentComparison,
   type OverviewStats,
+  type AIResourceMetrics,
 } from "./services/api";
 
 const navItems = [
@@ -544,14 +545,19 @@ function Dashboard({
   workspace: string;
 }) {
   const [stats, setStats] = useState<OverviewStats | null>(null);
+  const [health, setHealth] = useState<HealthStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
   const loadData = useCallback(async () => {
     try {
       setLoading(true);
-      const statsData = await api.getStatsOverview();
+      const [statsData, healthData] = await Promise.all([
+        api.getStatsOverview(),
+        api.getHealth().catch(() => null),
+      ]);
       setStats(statsData);
+      setHealth(healthData);
       setError("");
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to load dashboard data");
@@ -593,6 +599,20 @@ function Dashboard({
           <p className="eyebrow">{new Date().toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" })} · {workspace}</p>
           <h1>Security Dashboard</h1>
           <p>Understand your exposure and focus on what needs attention.</p>
+          {health && (
+            <p style={{ marginTop: "6px", fontSize: "12px", color: "var(--muted)" }}>
+              <Badge tone={health.ai_configured ? "Supported" : "Incomplete"}>
+                {health.local_ai_available && health.cloud_ai_status === "ready"
+                  ? "Automated AI Ready"
+                  : health.local_ai_available
+                  ? "Local AI Active"
+                  : health.ai_configured
+                  ? "Cloud AI Ready"
+                  : "Rule-Based Mode"}
+              </Badge>
+              {(health.pending_ai_analyses || 0) > 0 && ` · ${health.pending_ai_analyses} explanation(s) pending`}
+            </p>
+          )}
         </div>
         <Button onClick={() => navigate("New Assessment")}><Icon name="plus" size={16}/>New Assessment</Button>
       </section>
@@ -1518,6 +1538,20 @@ function FindingsExplorer({
   const visible = filtered.slice((page - 1) * perPage, page * perPage);
 
   const pendingAiCount = findings.filter(f => !f.ai_analysis).length;
+  const needsVerificationCount = findings.filter((f) => {
+    const review = f.review_status || "Open";
+    if (["Fixed", "Accepted Risk", "False Positive"].includes(review)) return false;
+    const conf = f.confidence_status || f.evidence_status || "Supported";
+    const proc = f.ai_analysis?.processing_status || "";
+    return (
+      conf === "Needs Verification" ||
+      conf === "Incomplete" ||
+      conf === "Inconclusive" ||
+      f.sentra_priority === "Needs Verification" ||
+      f.classification === "Potential Vulnerability" ||
+      ["PENDING_CLOUD_REVIEW", "HUMAN_REVIEW_REQUIRED", "UNAVAILABLE"].includes(proc)
+    );
+  }).length;
 
   return (
     <>
@@ -1553,14 +1587,16 @@ function FindingsExplorer({
           ["Total Findings", findings.length, "alert"],
           ["Critical", findings.filter(f => f.sentra_priority === "Critical").length, "alert"],
           ["High", findings.filter(f => f.sentra_priority === "High").length, "trend"],
-          ["Needs Verification", findings.filter(f => (f.confidence_status || f.evidence_status) === "Needs Verification").length, "search"],
+          ["Needs Verification", needsVerificationCount, "search"],
         ].map(([label, value, icon]) => (
           <div key={label as string}>
             <span className={String(label).toLowerCase().replace(" ", "-")}><Icon name={String(icon)} size={16}/></span>
             <p><small>{label as string}</small><strong>{value as number}</strong></p>
           </div>
         ))}
-        <p className="summary-note">All metrics calculated from live database records</p>
+        <p className="summary-note">
+          Needs Verification tracks unconfirmed exposures and findings awaiting human review · &ldquo;Supported&rdquo; scanner confidence confirms the observation, not an exploitable vulnerability
+        </p>
       </section>
 
       <section className="panel explorer-panel">
@@ -1806,12 +1842,25 @@ function FindingDetails({
   const reassessmentCount = finding.reassessment_count ?? 0;
   const maxReassessments = finding.max_reassessments ?? 3;
   const decisionLabels: Record<string, string> = {
-    RECOMMEND_REMEDIATION: "Remediation Ready",
+    RECOMMEND_REMEDIATION: "Precautionary Guidance Ready",
     REVIEW_EXISTING_EVIDENCE: "Review Existing Evidence",
-    REQUEST_HUMAN_REVIEW: "Human Review Needed",
+    REQUEST_HUMAN_REVIEW: "Human Verification Recommended",
     INSUFFICIENT_EVIDENCE: "Insufficient Evidence",
   };
   const currentDecision = ai?.decision || ai?.next_action || "";
+  const remSufficient = ai?.evidence_sufficient_for_remediation ?? (ai?.evidence_sufficient !== false);
+  const confSufficient = ai?.evidence_sufficient_for_confirmation ?? (finding.classification === "Verified Vulnerability");
+  const remediationSteps = (() => {
+    const raw = (ai?.remediation || finding.remediation_guidance || "").trim();
+    if (!raw) return [];
+    const lines = raw.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+    if (lines.length > 1) return lines;
+    const splitSentences = raw.split(/(?<!\d)\.\s+(?=[A-Z])/).map((s) => s.trim()).filter(Boolean);
+    if (splitSentences.length > 1) {
+      return splitSentences.map((s, idx) => `${idx + 1}. ${s.replace(/^\d+[\.)]\s*/, "").replace(/\.?$/, ".")}`);
+    }
+    return lines;
+  })();
 
   return (
     <>
@@ -1914,10 +1963,59 @@ function FindingDetails({
 
             {!analyzing && ai ? (
               <>
-                <div className="guidance-warning">
-                  <Icon name="sparkles" size={15}/>
-                  <span>AI-Generated Interpretation ({ai.model_used}) — Separate from raw scanner evidence above. Please confirm findings before making production changes.</span>
-                </div>
+                {(() => {
+                  const statusLabels: Record<string, string> = {
+                    DETERMINISTIC: "Deterministic",
+                    LOCAL_ACCEPTED: "Local AI",
+                    CLOUD_CORRECTED: "Cloud-Corrected Local AI",
+                    CLOUD_GENERATED: "Cloud AI",
+                    CACHE_HIT: "Cached Analysis",
+                    PENDING_CLOUD_REVIEW: "Pending Cloud Review",
+                    HUMAN_REVIEW_REQUIRED: "Human Review Required",
+                    UNAVAILABLE: "Unavailable",
+                  };
+                  const procStatus = ai.processing_status || "CLOUD_GENERATED";
+                  const sourceText = statusLabels[procStatus] || procStatus;
+                  const sectionEntries = Object.entries(ai.section_metadata || {});
+                  return (
+                    <>
+                      <div className="guidance-warning">
+                        <Icon name="sparkles" size={15}/>
+                        <span>
+                          <strong>{sourceText}</strong> ({ai.model_used}) — Separate from raw scanner evidence above. Please confirm findings before making production changes.
+                        </span>
+                      </div>
+                      {procStatus === "PENDING_CLOUD_REVIEW" && (
+                        <div className="import-error-banner" style={{ marginBottom: "14px" }}>
+                          <Icon name="alert"/>
+                          <div>
+                            <strong>Some sections are awaiting deeper review</strong>
+                            <p>Validated local guidance is shown below. Unresolved sections ({(ai.pending_cloud_sections || []).join(", ") || "review"}) can be retried when cloud AI is available.</p>
+                          </div>
+                          <Button variant="secondary" onClick={() => handleTriggerAI(true)} disabled={analyzing}>
+                            <Icon name="refresh" size={14}/> Retry Unresolved
+                          </Button>
+                        </div>
+                      )}
+                      {sectionEntries.length > 0 && (
+                        <details style={{ marginBottom: "12px", fontSize: "12px", color: "var(--muted)" }}>
+                          <summary style={{ cursor: "pointer" }}>Technical AI &amp; Section Provenance</summary>
+                          <div style={{ display: "grid", gap: "4px", marginTop: "8px", paddingLeft: "8px" }}>
+                            {sectionEntries.map(([secName, meta]) => (
+                              <div key={secName}>
+                                <strong style={{ textTransform: "capitalize" }}>{secName.replace("_", " ")}:</strong>{" "}
+                                {statusLabels[meta.status] || meta.status} · {meta.provider} ({meta.model || "n/a"})
+                                {meta.cached ? " · cached" : ""}
+                                {meta.cloud_corrected ? " · cloud-corrected" : ""}
+                                {meta.rejection_reason ? ` · Note: ${meta.rejection_reason}` : ""}
+                              </div>
+                            ))}
+                          </div>
+                        </details>
+                      )}
+                    </>
+                  );
+                })()}
                 <div className="explanation-grid">
                   <div>
                     <strong>What does this mean?</strong>
@@ -1937,19 +2035,37 @@ function FindingDetails({
                   )}
                   {currentDecision && (
                     <div>
-                      <strong>AI Assessment Decision</strong>
-                      <p>
+                      <strong>Assessment Guidance &amp; Verification Status</strong>
+                      <p style={{ marginBottom: "8px" }}>
                         <Badge tone={currentDecision === "INSUFFICIENT_EVIDENCE" ? "Incomplete" : currentDecision === "RECOMMEND_REMEDIATION" ? "Supported" : "Medium"}>
                           {decisionLabels[currentDecision] || currentDecision}
                         </Badge>
-                        {" "}· Evidence sufficient: <strong>{ai.evidence_sufficient === false ? "No" : "Yes"}</strong>
-                        {ai.human_review_needed !== false ? " · Human review recommended" : ""}
                       </p>
-                      {ai.missing_information && (
-                        <p style={{ marginTop: "6px", color: "var(--muted)", fontSize: "13px" }}>
-                          <strong>Missing information:</strong> {ai.missing_information}
-                        </p>
-                      )}
+                      <div style={{ display: "grid", gap: "4px", fontSize: "13px" }}>
+                        <div>
+                          <strong>Defensive Recommendations:</strong>{" "}
+                          {remSufficient
+                            ? "Sufficient evidence to provide precautionary defensive guidance."
+                            : "More evidence is needed before recommending configuration changes."}
+                        </div>
+                        <div>
+                          <strong>Vulnerability Confirmation:</strong>{" "}
+                          {confSufficient
+                            ? "Supported by direct confirming proof."
+                            : "Not confirmed as an exploitable vulnerability (based on scanner observation only)."}
+                        </div>
+                        <div>
+                          <strong>Human Verification:</strong>{" "}
+                          {ai.human_review_needed !== false
+                            ? "Recommended — verify service configuration and intended exposure."
+                            : "Reviewed / Optional."}
+                        </div>
+                        {ai.missing_information && (
+                          <div style={{ color: "var(--muted)" }}>
+                            <strong>Missing Information:</strong> {ai.missing_information}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1975,9 +2091,9 @@ function FindingDetails({
               <span>03</span>
               <div><p className="eyebrow">Actionable Steps</p><h2>Remediation Checklist</h2></div>
             </div>
-            {ai && ai.remediation ? (
+            {remediationSteps.length > 0 ? (
               <div style={{ marginTop: "10px", lineHeight: "1.7" }}>
-                {ai.remediation.split(/\n+/).filter(Boolean).map((step, idx) => (
+                {remediationSteps.map((step, idx) => (
                   <div key={idx} className="remediation-list" style={{ marginBottom: "8px" }}>
                     <p>{step}</p>
                   </div>
@@ -1985,7 +2101,7 @@ function FindingDetails({
               </div>
             ) : (
               <p style={{ color: "var(--muted)", padding: "12px 0" }}>
-                {finding.remediation_guidance || "Inspect the service version and restrict listening network exposure."}
+                Inspect the service version and restrict listening network exposure.
               </p>
             )}
           </section>
@@ -2574,6 +2690,7 @@ function SettingsPage({
   ]);
   const [helpSearch, setHelpSearch] = useState("");
   const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [aiMetrics, setAiMetrics] = useState<AIResourceMetrics | null>(null);
 
   useEffect(() => {
     setTab(validTabs.includes(initialTab) ? initialTab : "General");
@@ -2583,6 +2700,10 @@ function SettingsPage({
     api
       .getHealth()
       .then(setHealth)
+      .catch(() => {});
+    api
+      .getAIMetrics()
+      .then(setAiMetrics)
       .catch(() => {});
   }, []);
 
@@ -2825,6 +2946,55 @@ function SettingsPage({
                   </p>
                 </div>
               </div>
+
+              <details style={{ marginTop: "18px", border: "1px solid var(--border)", borderRadius: "8px", padding: "14px" }}>
+                <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: "14px" }}>
+                  AI Engine Status &amp; Resource Diagnostics (Developer View)
+                </summary>
+                <div style={{ marginTop: "12px", fontSize: "13px", display: "grid", gap: "10px" }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "16px" }}>
+                    <span><strong>Mode:</strong> {aiMetrics?.engine.mode || health?.ai_provider || "hybrid"}</span>
+                    <span><strong>Local AI:</strong> {aiMetrics?.engine.local_ai_available ? `Available (${aiMetrics.engine.local_model})` : (aiMetrics?.engine.local_status || "Unavailable")}</span>
+                    <span><strong>Cloud AI:</strong> {aiMetrics?.engine.cloud_model || health?.ai_model} ({aiMetrics?.engine.cloud_status || health?.cloud_ai_status || "unknown"})</span>
+                  </div>
+                  {aiMetrics && (
+                    <>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: "8px", color: "var(--muted)" }}>
+                        <div>Unique Findings Analyzed: <strong>{aiMetrics.metrics.unique_findings_analyzed ?? aiMetrics.metrics.total_findings_analyzed}</strong></div>
+                        <div>Total Metric Events: <strong>{aiMetrics.metrics.total_metric_events}</strong></div>
+                        <div>Repeated Processing Events: <strong>{aiMetrics.metrics.repeated_processing_events ?? 0}</strong></div>
+                        <div>Deterministic Findings: <strong>{aiMetrics.metrics.deterministic_findings}</strong></div>
+                        <div>Local AI Completed: <strong>{aiMetrics.metrics.local_completed_findings}</strong></div>
+                        <div>Cloud-Corrected Findings: <strong>{aiMetrics.metrics.cloud_corrected_findings}</strong></div>
+                        <div>Full Cloud Findings: <strong>{aiMetrics.metrics.full_cloud_findings}</strong></div>
+                        <div>Cache Hits: <strong>{aiMetrics.metrics.cache_hits}</strong></div>
+                        <div>Local Ollama Requests: <strong>{aiMetrics.metrics.local_requests}</strong></div>
+                        <div>Cloud Logical Operations: <strong>{aiMetrics.metrics.cloud_logical_operations ?? 0}</strong></div>
+                        <div>Gemini API Attempts: <strong>{aiMetrics.metrics.gemini_api_attempts ?? aiMetrics.metrics.gemini_requests}</strong></div>
+                        <div>Gemini Successful Requests: <strong>{aiMetrics.metrics.gemini_successful_requests ?? 0}</strong></div>
+                        <div>Gemini Failed Requests: <strong>{aiMetrics.metrics.gemini_failed_requests ?? 0}</strong></div>
+                        <div>Gemini Retry Attempts: <strong>{aiMetrics.metrics.gemini_retry_attempts ?? 0}</strong></div>
+                        <div>Model Failover Events: <strong>{aiMetrics.metrics.gemini_failover_events ?? 0}</strong></div>
+                        <div>Fresh Local Accepted Sections: <strong>{aiMetrics.metrics.fresh_local_accepted_sections ?? aiMetrics.metrics.local_accepted_sections ?? 0} ({aiMetrics.metrics.local_section_acceptance_rate ?? 0}%)</strong></div>
+                        <div>Cloud-Corrected Sections: <strong>{aiMetrics.metrics.cloud_corrected_sections} ({aiMetrics.metrics.cloud_section_correction_rate ?? 0}%)</strong></div>
+                        <div>Cached Sections Reused: <strong>{aiMetrics.metrics.cached_reused_sections ?? 0}</strong></div>
+                        <div>Deterministic Sections: <strong>{aiMetrics.metrics.deterministic_sections ?? 0}</strong></div>
+                        <div>Validation Rejections: <strong>{aiMetrics.metrics.validation_failures}</strong></div>
+                        <div>Gemini Tokens (In / Out): <strong>{aiMetrics.metrics.gemini_input_tokens} / {aiMetrics.metrics.gemini_output_tokens}</strong></div>
+                        <div>Ollama Tokens (In / Out): <strong>{aiMetrics.metrics.ollama_prompt_tokens} / {aiMetrics.metrics.ollama_eval_tokens}</strong></div>
+                        <div>Avg Response Time: <strong>{aiMetrics.metrics.avg_response_time_ms} ms</strong></div>
+                        <div>Pending Analyses: <strong>{aiMetrics.metrics.pending_analyses}</strong></div>
+                        <div>Human Review Events: <strong>{aiMetrics.metrics.human_review_required}</strong></div>
+                      </div>
+                      {aiMetrics.metrics.sdk_retry_measurement_note && (
+                        <p style={{ fontSize: "12px", color: "var(--muted)", marginTop: "4px" }}>
+                          {aiMetrics.metrics.sdk_retry_measurement_note}
+                        </p>
+                      )}
+                    </>
+                  )}
+                </div>
+              </details>
             </section>
           )}
 

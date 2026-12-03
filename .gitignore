@@ -44,7 +44,7 @@ backend/data/
 *.pdf
 reports/
 
-# External scanner binaries & template caches (install locally, do not commit)
+# External scanner binaries, Ollama model weights & template caches (install locally, do not commit)
 tools/
 *.exe
 *.dll
@@ -53,6 +53,12 @@ tools/
 nuclei-templates/
 .pdcp/
 .nuclei/
+.ollama/
+models/
+Modelfile*
+*.gguf
+*.safetensors
+*.bin
 
 # Logs, temporary files & OS artifacts
 *.log
@@ -62,5 +68,7 @@ tmp/
 temp/
 *.tmp
 .tmp-*
+sentra_pytest_*
+sentra_bench_*
 .DS_Store
 Thumbs.db

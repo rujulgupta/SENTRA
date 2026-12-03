@@ -22,6 +22,7 @@ from database import (
     update_finding_review,
     get_decision_history,
     count_reassessments,
+    get_ai_metrics_summary,
     delete_assessment as db_delete_assessment,
 )
 from models import (
@@ -42,10 +43,12 @@ from engine.ai_analyzer import (
     analyze_finding_with_ai,
     analyze_findings_batch_with_ai,
     reassess_finding_with_ai,
+    get_cloud_quota_status,
     AIProviderUnavailableError,
     ReassessmentLimitError,
     MAX_REASSESSMENT_ITERATIONS,
 )
+from engine.ollama_client import check_ollama_available
 from engine.prioritizer import classify_finding, get_deployment_context, SCORE_METHODOLOGY_SUMMARY
 from engine.report_pdf import generate_assessment_pdf
 
@@ -73,14 +76,23 @@ app.add_middleware(
 
 @app.get("/api/health", response_model=HealthResponse)
 def get_health():
-    """Report health and scanner engine availability."""
+    """Report health, scanner availability, and AI engine status."""
     nmap_ok, nmap_msg = check_nmap_available()
     nuclei_ok, nuclei_msg = check_nuclei_available()
-    
+    ollama_ok, ollama_msg, _ = check_ollama_available() if config.AI_PROVIDER != "cloud_only" else (False, "Disabled in cloud_only mode", [])
+    metrics = get_ai_metrics_summary()
+
     return HealthResponse(
         status="healthy",
-        ai_configured=bool(config.GEMINI_API_KEY),
+        ai_configured=bool(config.GEMINI_API_KEY) or ollama_ok,
         ai_model=config.GEMINI_MODEL,
+        ai_provider=config.AI_PROVIDER,
+        ai_routing_strategy=config.AI_ROUTING_STRATEGY,
+        local_ai_available=ollama_ok,
+        local_ai_model=config.OLLAMA_MODEL,
+        local_ai_status=ollama_msg,
+        cloud_ai_status=get_cloud_quota_status(),
+        pending_ai_analyses=metrics["pending_analyses"],
         scanners=[
             ScannerHealth(
                 name="Nmap",
@@ -96,6 +108,25 @@ def get_health():
             )
         ]
     )
+
+@app.get("/api/ai/metrics")
+def get_ai_resource_metrics():
+    """Return actual SQLite-recorded AI resource utilization and provider status."""
+    ollama_ok, ollama_msg, ollama_models = check_ollama_available() if config.AI_PROVIDER != "cloud_only" else (False, "Disabled in cloud_only mode", [])
+    return {
+        "engine": {
+            "mode": config.AI_PROVIDER,
+            "routing_strategy": config.AI_ROUTING_STRATEGY,
+            "local_ai_available": ollama_ok,
+            "local_model": config.OLLAMA_MODEL,
+            "local_status": ollama_msg,
+            "installed_local_models": ollama_models,
+            "cloud_configured": bool(config.GEMINI_API_KEY),
+            "cloud_model": config.GEMINI_MODEL,
+            "cloud_status": get_cloud_quota_status(),
+        },
+        "metrics": get_ai_metrics_summary(),
+    }
 
 @app.get("/api/health/scanners")
 def get_scanner_health():
@@ -144,7 +175,10 @@ def format_finding_dict(f: dict, include_history: bool = False) -> dict:
     if "ai_analysis" not in d:
         d["ai_analysis"] = None
     if "ai_analysis_status" not in d:
-        d["ai_analysis_status"] = "completed" if d["ai_analysis"] else "pending"
+        if d["ai_analysis"] and d["ai_analysis"].get("processing_status") == "PENDING_CLOUD_REVIEW":
+            d["ai_analysis_status"] = "pending_cloud"
+        else:
+            d["ai_analysis_status"] = "completed" if d["ai_analysis"] else "pending"
     if include_history and d.get("id"):
         d["decision_history"] = get_decision_history(d["id"])
         d["reassessment_count"] = count_reassessments(d["id"])
@@ -348,25 +382,38 @@ def _serialize_analysis_payload(finding_id: str, analysis: dict) -> dict:
         "next_action": analysis.get("next_action", decision),
         "decision": decision,
         "evidence_sufficient": bool(analysis.get("evidence_sufficient", True)),
+        "evidence_sufficient_for_remediation": bool(
+            analysis.get("evidence_sufficient_for_remediation", analysis.get("evidence_sufficient", True))
+        ),
+        "evidence_sufficient_for_confirmation": bool(
+            analysis.get("evidence_sufficient_for_confirmation", False)
+        ),
         "missing_information": analysis.get("missing_information", ""),
         "human_review_needed": bool(analysis.get("human_review_needed", True)),
         "can_resolve_from_existing_evidence": bool(analysis.get("can_resolve_from_existing_evidence", False)),
         "remediation_ready": bool(analysis.get("remediation_ready", True)),
+        "processing_status": analysis.get("processing_status", "CLOUD_GENERATED"),
+        "provider_used": analysis.get("provider_used", ""),
+        "section_metadata": analysis.get("section_metadata", {}),
+        "prompt_version": analysis.get("prompt_version", config.PROMPT_VERSION),
+        "validation_policy_version": analysis.get("validation_policy_version", config.VALIDATION_POLICY_VERSION),
+        "cloud_corrected": bool(analysis.get("cloud_corrected", False)),
+        "pending_cloud_sections": analysis.get("pending_cloud_sections", []),
         "model_used": analysis.get("model_used", ""),
         "created_at": analysis.get("created_at", ""),
     }
 
 @app.post("/api/findings/{finding_id}/analyze")
 async def trigger_ai_analysis(finding_id: str, force: bool = Query(False)):
-    """Trigger on-demand AI analysis for a finding (reusing cache unless force=true)."""
+    """Trigger on-demand AI analysis for a finding via the intelligent hybrid cascade."""
     f = get_finding(finding_id)
     if not f:
         raise HTTPException(status_code=404, detail=f"Finding '{finding_id}' not found.")
 
-    if not config.GEMINI_API_KEY:
+    if config.AI_PROVIDER == "cloud_only" and not config.GEMINI_API_KEY:
         raise HTTPException(
             status_code=503,
-            detail="Gemini AI is not configured. Set GEMINI_API_KEY in backend/.env to enable AI analysis."
+            detail="Gemini AI is not configured. Set GEMINI_API_KEY in backend/.env for cloud_only mode."
         )
 
     loop = asyncio.get_running_loop()
@@ -406,7 +453,7 @@ async def reassess_finding(finding_id: str, req: ReassessFindingRequest):
     if not f:
         raise HTTPException(status_code=404, detail=f"Finding '{finding_id}' not found.")
 
-    if not config.GEMINI_API_KEY:
+    if not config.GEMINI_API_KEY and config.AI_PROVIDER == "cloud_only":
         raise HTTPException(
             status_code=503,
             detail="Gemini AI is not configured. Set GEMINI_API_KEY in backend/.env to enable reassessment."
@@ -445,23 +492,26 @@ async def reassess_finding(finding_id: str, req: ReassessFindingRequest):
 
 @app.post("/api/assessments/{assessment_id}/analyze-pending")
 async def retry_pending_ai_analysis(assessment_id: str):
-    """Retry AI analysis only for pending findings in an assessment without re-running scanners."""
+    """Retry AI analysis only for pending or pending-cloud findings without re-running scanners."""
     a = get_assessment(assessment_id)
     if not a:
         raise HTTPException(status_code=404, detail=f"Assessment '{assessment_id}' not found.")
 
     findings = [format_finding_dict(f) for f in get_findings_for_assessment(assessment_id)]
-    pending = [f for f in findings if not f.get("ai_analysis")]
+    pending = [
+        f for f in findings
+        if not f.get("ai_analysis")
+        or (f.get("ai_analysis") or {}).get("processing_status") in ("PENDING_CLOUD_REVIEW", "UNAVAILABLE")
+    ]
     if not pending:
         return {
             "assessment_id": assessment_id,
             "status": "completed",
             "analyzed_count": 0,
             "pending_count": 0,
-            "message": "All findings for this assessment already have AI explanations.",
+            "message": "All findings for this assessment already have validated explanations.",
         }
 
-    # Prioritize significant findings before informational observations
     ordered_pending = sorted(
         pending,
         key=lambda item: (
@@ -470,9 +520,15 @@ async def retry_pending_ai_analysis(assessment_id: str):
         ),
     )
 
+    has_pending_cloud = any((f.get("ai_analysis") or {}).get("processing_status") == "PENDING_CLOUD_REVIEW" for f in ordered_pending)
     loop = asyncio.get_running_loop()
     try:
-        analyzed_map = await loop.run_in_executor(None, analyze_findings_batch_with_ai, ordered_pending, False)
+        analyzed_map = await loop.run_in_executor(
+            None,
+            analyze_findings_batch_with_ai,
+            ordered_pending,
+            has_pending_cloud,
+        )
     except AIProviderUnavailableError as exc:
         logger.warning("Pending AI retry unavailable for %s (%s): %s", assessment_id, exc.reason_code, exc)
         status_code = 429 if exc.reason_code in ("daily_quota_exhausted", "rate_limited") else 503
@@ -482,13 +538,16 @@ async def retry_pending_ai_analysis(assessment_id: str):
         logger.error("Pending AI retry failed for %s: %s", assessment_id, exc)
         raise HTTPException(status_code=503, detail=f"AI analysis failed: {exc}")
 
-    remaining_pending = [f for f in get_findings_for_assessment(assessment_id) if not f.get("ai_analysis")]
-    analyzed_now = len(analyzed_map)
+    remaining_pending = [
+        f for f in get_findings_for_assessment(assessment_id)
+        if not f.get("ai_analysis") or (f.get("ai_analysis") or {}).get("processing_status") in ("PENDING_CLOUD_REVIEW", "UNAVAILABLE")
+    ]
+    analyzed_now = sum(1 for item in analyzed_map.values() if item.get("processing_status") != "PENDING_CLOUD_REVIEW")
     total_count = len(findings)
     done_count = total_count - len(remaining_pending)
 
     if a.get("status") in ("completed", "partial"):
-        msg = f"Assessment complete. {total_count} findings evaluated (Score: {a.get('security_score', 100)}/100). (AI analyzed {done_count}/{total_count} findings.)"
+        msg = f"Assessment complete. {total_count} findings evaluated (Score: {a.get('security_score', 100)}/100). (Explanations completed for {done_count}/{total_count} findings.)"
         update_assessment_status(
             assessment_id,
             status=a["status"],
@@ -502,7 +561,7 @@ async def retry_pending_ai_analysis(assessment_id: str):
         "status": "completed",
         "analyzed_count": analyzed_now,
         "pending_count": len(remaining_pending),
-        "message": f"AI analysis completed for {analyzed_now} pending finding(s).",
+        "message": f"Completed analysis for {analyzed_now} pending finding(s)." if analyzed_now else "Some sections remain pending cloud review.",
     }
 
 ALLOWED_REVIEW_STATUSES = {"Open", "In Progress", "Awaiting Verification", "Fixed", "Accepted Risk", "False Positive"}

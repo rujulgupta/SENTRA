@@ -10,13 +10,15 @@ from database import (
 )
 from scanners.nmap_scanner import run_nmap_scan, ScannerExecutionError, ScannerNotAvailableError
 from scanners.nuclei_scanner import run_nuclei_scan, NucleiExecutionError, NucleiNotAvailableError
-from engine.prioritizer import prioritize_finding, calculate_assessment_summary, classify_finding
+from engine.prioritizer import prioritize_finding, calculate_assessment_summary
 from engine.ai_analyzer import (
     analyze_findings_batch_with_ai,
     compute_finding_cache_key,
     AIProviderUnavailableError,
     MAX_BATCH_FINDINGS,
 )
+from engine.deterministic_analyzer import should_use_deterministic
+from engine.ollama_client import check_ollama_available
 from database import find_cached_ai_analysis
 
 logger = logging.getLogger(__name__)
@@ -146,12 +148,12 @@ async def execute_scan_job(assessment_id: str):
         counts, score = calculate_assessment_summary(prioritized_findings)
         update_assessment_summary(assessment_id, counts, score)
 
-        # Stage 5: Automatic AI Explanation & Remediation (cached + batched, significant findings prioritized)
+        # Stage 5: Automatic Hybrid AI Explanation & Remediation (deterministic + cache + Ollama + selective Gemini)
         ai_completed_count = 0
+        pending_cloud_count = 0
         ai_unavailable_msg = ""
         total_findings = len(prioritized_findings)
         if prioritized_findings:
-            # Put actionable/significant findings before pure Informational Observations
             ordered_for_ai = sorted(
                 prioritized_findings,
                 key=lambda item: (
@@ -159,55 +161,54 @@ async def execute_scan_job(assessment_id: str):
                     -int(item.get("priority_score", 0)),
                 ),
             )
-            significant = [
-                f for f in ordered_for_ai
-                if f.get("classification") != "Informational Observation" or f.get("sentra_priority") != "Informational"
-            ]
-            informational = [f for f in ordered_for_ai if f not in significant]
-
-            # Count how many are already cached (free, 0 API requests)
-            uncached_sig = [f for f in significant if not find_cached_ai_analysis(compute_finding_cache_key(f))]
-            uncached_info = [f for f in informational if not find_cached_ai_analysis(compute_finding_cache_key(f))]
-
-            # Include informational observations in the batch only if they fit alongside uncached significant findings in 1 request
-            if len(uncached_sig) + len(uncached_info) <= MAX_BATCH_FINDINGS:
-                to_analyze = ordered_for_ai
-            else:
-                # Reuse cached informational analyses + batch-analyze uncached significant findings first
-                cached_info = [f for f in informational if f not in uncached_info]
-                to_analyze = significant + cached_info
-
-            if config.GEMINI_API_KEY or any(find_cached_ai_analysis(compute_finding_cache_key(f)) for f in ordered_for_ai):
-                update_assessment_status(
-                    assessment_id,
-                    status="analyzing",
-                    progress=90,
-                    stage_message=f"Analyzing {len(to_analyze)} prioritized finding(s) with AI (reusing cached explanations where unchanged)..."
-                )
-                loop = asyncio.get_running_loop()
-                try:
-                    analyzed_map = await loop.run_in_executor(None, analyze_findings_batch_with_ai, to_analyze)
-                    ai_completed_count = len(analyzed_map)
-                except AIProviderUnavailableError as ai_exc:
-                    logger.warning("Auto-AI analysis paused for %s (%s): %s", assessment_id, ai_exc.reason_code, ai_exc)
-                    ai_unavailable_msg = str(ai_exc)
-                except Exception as ai_exc:
-                    logger.warning("Auto-AI analysis error for %s: %s", assessment_id, ai_exc)
-                    ai_unavailable_msg = "AI explanation service was temporarily unavailable."
-            else:
-                logger.info("GEMINI_API_KEY not configured; retaining scanner findings without AI analysis.")
-                ai_unavailable_msg = "Gemini API key not configured."
+            update_assessment_status(
+                assessment_id,
+                status="analyzing",
+                progress=90,
+                stage_message=f"Generating plain-English explanations for {len(ordered_for_ai)} finding(s)..."
+            )
+            loop = asyncio.get_running_loop()
+            try:
+                analyzed_map = await loop.run_in_executor(None, analyze_findings_batch_with_ai, ordered_for_ai)
+                for item in analyzed_map.values():
+                    if item.get("processing_status") == "PENDING_CLOUD_REVIEW":
+                        pending_cloud_count += 1
+                    else:
+                        ai_completed_count += 1
+            except AIProviderUnavailableError as ai_exc:
+                logger.warning("Auto-AI analysis paused for %s (%s): %s", assessment_id, ai_exc.reason_code, ai_exc)
+                ai_unavailable_msg = "AI explanation service was temporarily unavailable."
+                # Ensure deterministic/cached findings are still processed even if cloud/local failed for others
+                fallback_subset = [
+                    f for f in ordered_for_ai
+                    if should_use_deterministic(f) or find_cached_ai_analysis(
+                        compute_finding_cache_key(f),
+                        prompt_version=config.PROMPT_VERSION,
+                        validation_policy_version=config.VALIDATION_POLICY_VERSION,
+                    )
+                ]
+                if fallback_subset:
+                    try:
+                        partial_map = await loop.run_in_executor(None, analyze_findings_batch_with_ai, fallback_subset)
+                        ai_completed_count = len(partial_map)
+                    except Exception:
+                        pass
+            except Exception as ai_exc:
+                logger.warning("Auto-AI analysis error for %s: %s", assessment_id, ai_exc)
+                ai_unavailable_msg = "AI explanation service was temporarily unavailable."
 
         # Final Status determination
         pending_count = max(0, total_findings - ai_completed_count)
         ai_note = ""
         if prioritized_findings:
             if ai_unavailable_msg and ai_completed_count == 0:
-                ai_note = f" (Scanner findings preserved; AI analysis pending: {ai_unavailable_msg})"
+                ai_note = " (Scanner findings preserved; AI explanations pending—you can retry without re-scanning.)"
+            elif pending_cloud_count > 0:
+                ai_note = f" ({ai_completed_count}/{total_findings} completed; {pending_cloud_count} awaiting cloud review—scanner findings preserved.)"
             elif pending_count > 0:
-                ai_note = f" ({ai_completed_count}/{total_findings} AI-analyzed; {pending_count} pending—use 'Retry Pending AI' without re-scanning.)"
+                ai_note = f" ({ai_completed_count}/{total_findings} analyzed; {pending_count} pending—retry AI without re-scanning.)"
             else:
-                ai_note = f" (AI analyzed {ai_completed_count}/{total_findings} findings.)"
+                ai_note = f" (Explanations generated for {ai_completed_count}/{total_findings} findings.)"
 
         if not findings and errors:
             final_status = "failed"

@@ -12,12 +12,27 @@ DATA_DIR.mkdir(exist_ok=True)
 load_dotenv(BASE_DIR / ".env")
 
 # Database
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DATA_DIR / 'sentra.db'}")
-DB_PATH = DATA_DIR / "sentra.db"
+DB_PATH = Path(os.getenv("SENTRA_DB_PATH", str(DATA_DIR / "sentra.db")))
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DB_PATH}")
 
-# Gemini AI
+# AI Operating Modes & Routing Policy
+AI_PROVIDER = os.getenv("AI_PROVIDER", "hybrid").strip().lower()  # hybrid | local_only | cloud_only
+AI_ROUTING_STRATEGY = os.getenv("AI_ROUTING_STRATEGY", "local_first_cascade").strip().lower()
+PROMPT_VERSION = "v2.1"
+VALIDATION_POLICY_VERSION = "v2.0"
+
+# Gemini Cloud AI
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+
+# Ollama Local AI
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:1.7b").strip()
+OLLAMA_THINK = os.getenv("OLLAMA_THINK", "false").strip().lower() in ("1", "true", "yes")
+OLLAMA_CONTEXT_LENGTH = int(os.getenv("OLLAMA_CONTEXT_LENGTH", "4096"))
+OLLAMA_MAX_CONCURRENT_REQUESTS = max(1, int(os.getenv("OLLAMA_MAX_CONCURRENT_REQUESTS", "1")))
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "60s").strip()
+OLLAMA_TIMEOUT_SECONDS = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60"))
 
 # Detect Nmap executable path
 def find_nmap():

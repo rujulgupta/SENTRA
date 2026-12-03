@@ -200,23 +200,70 @@ def generate_assessment_pdf(assessment: Dict[str, Any], findings: List[Dict[str,
             remediation_text = ai_remediation or f.get("remediation") or "Inspect and update service configuration."
             evidence_html = escape(str(f.get("evidence", "No evidence recorded."))).replace("\n", "<br/>")
 
+            status_labels = {
+                "DETERMINISTIC": "Deterministic Rule Analysis",
+                "LOCAL_ACCEPTED": "Local AI (Validated)",
+                "CLOUD_CORRECTED": "Cloud-Corrected Local AI",
+                "CLOUD_GENERATED": "Cloud AI",
+                "CACHE_HIT": "Cached Validated Analysis",
+                "PENDING_CLOUD_REVIEW": "Pending Cloud Review (Partial Local Analysis)",
+                "HUMAN_REVIEW_REQUIRED": "Human Review Required",
+                "UNAVAILABLE": "AI Analysis Unavailable",
+            }
+            proc_status = ai.get("processing_status") or ("UNAVAILABLE" if not ai else "CLOUD_GENERATED")
+            source_label = status_labels.get(proc_status, proc_status)
+            pending_secs = ai.get("pending_cloud_sections") or []
+            missing_info = ai.get("missing_information") or ""
+            classification = str(f.get("classification", "Potential Vulnerability"))
+            confirmation_note = (
+                "Confirmed by supporting scanner proof"
+                if classification == "Verified Vulnerability"
+                else "Not confirmed as an exploitable vulnerability (scanner observation only)"
+            )
+            guidance_ready = bool(ai.get("evidence_sufficient_for_remediation", ai.get("evidence_sufficient", bool(explanation))))
+            guidance_note = (
+                "Precautionary defensive steps supported by observation"
+                if guidance_ready
+                else "Additional configuration details needed"
+            )
+            human_req = bool(ai.get("human_review_needed", True))
+            review_state = str(f.get("review_status", "Open") or "Open")
+            verification_note = (
+                f"Required ({review_state})" if human_req else f"Completed / Optional ({review_state})"
+            )
+
             detail_blocks = [
                 Paragraph(f"<b>{idx}. {escape(str(f.get('title', '')))}</b> [{escape(str(f.get('id', '')))}]", bold_body),
-                Paragraph(f"<b>Asset:</b> {escape(str(f.get('host', '')))}:{escape(str(f.get('port', '')))} | <b>Priority:</b> {escape(str(f.get('sentra_priority', '')))} | <b>Scanner Severity:</b> {escape(str(f.get('original_severity', '')))} | <b>Classification:</b> {escape(str(f.get('classification', 'Potential Vulnerability')))}", body_style),
+                Paragraph(f"<b>Asset:</b> {escape(str(f.get('host', '')))}:{escape(str(f.get('port', '')))} | <b>Priority:</b> {escape(str(f.get('sentra_priority', '')))} | <b>Scanner Severity:</b> {escape(str(f.get('original_severity', '')))} | <b>Classification:</b> {escape(classification)}", body_style),
+                Paragraph(f"<b>Confirmation Status:</b> {escape(confirmation_note)} | <b>Defensive Guidance:</b> {escape(guidance_note)} | <b>Human Verification:</b> {escape(verification_note)}", body_style),
                 Spacer(1, 4),
                 Paragraph(f"<b>Description:</b> {escape(str(f.get('description', '')))}", body_style),
                 Spacer(1, 4),
-                Paragraph("<b>Scanner Evidence:</b>", bold_body),
+                Paragraph("<b>Scanner Evidence (Observed Fact):</b>", bold_body),
                 Paragraph(evidence_html, code_style),
                 Spacer(1, 4),
-                Paragraph(f"<b>Remediation Guidance:</b> {escape(str(remediation_text)).replace(chr(10), '<br/>')}", body_style),
+                Paragraph(f"<b>Remediation Guidance:</b><br/>{escape(str(remediation_text)).replace(chr(10), '<br/>')}", body_style),
             ]
             if explanation:
+                disclaimer = (
+                    "Note: Generated from deterministic SENTRA rules and observed scanner facts; human verification is still required before production changes."
+                    if proc_status == "DETERMINISTIC"
+                    else "Note: AI-generated interpretation separate from raw scanner evidence; requires human verification and does not confirm unverified vulnerabilities."
+                )
                 detail_blocks.extend([
                     Spacer(1, 4),
-                    Paragraph(f"<b>AI Plain-Language Analysis:</b> {escape(str(explanation))}", body_style),
-                    Paragraph(f"<b>Potential Impact:</b> {escape(str(impact))}", body_style)
+                    Paragraph(f"<b>Analysis Source:</b> {escape(source_label)} ({escape(disclaimer)})", body_style),
+                    Paragraph(f"<b>Plain-Language Explanation:</b> {escape(str(explanation))}", body_style),
+                    Paragraph(f"<b>Potential Impact:</b> {escape(str(impact))}", body_style),
                 ])
+                if pending_secs:
+                    detail_blocks.append(Paragraph(f"<b>Unresolved / Pending Sections:</b> {escape(', '.join(str(s) for s in pending_secs))}", body_style))
+                if missing_info:
+                    detail_blocks.append(Paragraph(f"<b>Missing Evidence / Limitations:</b> {escape(str(missing_info))}", body_style))
+            else:
+                detail_blocks.append(
+                    Paragraph("<b>Analysis Status:</b> AI explanation unavailable / pending — original scanner evidence is preserved above for human review.", body_style)
+                )
             detail_blocks.append(Spacer(1, 10))
             story.append(KeepTogether(detail_blocks))
 

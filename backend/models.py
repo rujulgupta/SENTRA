@@ -33,10 +33,19 @@ class AIAnalysisResponse(BaseModel):
     next_action: str = "REQUEST_HUMAN_REVIEW"
     decision: str = "REQUEST_HUMAN_REVIEW"
     evidence_sufficient: bool = True
+    evidence_sufficient_for_remediation: bool = True
+    evidence_sufficient_for_confirmation: bool = False
     missing_information: str = ""
     human_review_needed: bool = True
     can_resolve_from_existing_evidence: bool = False
     remediation_ready: bool = True
+    processing_status: str = "CLOUD_GENERATED"
+    provider_used: str = ""
+    section_metadata: Dict[str, Any] = Field(default_factory=dict)
+    prompt_version: str = ""
+    validation_policy_version: str = ""
+    cloud_corrected: bool = False
+    pending_cloud_sections: List[str] = Field(default_factory=list)
     model_used: str = ""
     created_at: str = ""
 
@@ -128,4 +137,11 @@ class HealthResponse(BaseModel):
     status: str
     ai_configured: bool
     ai_model: str
+    ai_provider: str = "hybrid"
+    ai_routing_strategy: str = "local_first_cascade"
+    local_ai_available: bool = False
+    local_ai_model: str = "qwen3:1.7b"
+    local_ai_status: str = ""
+    cloud_ai_status: str = "ready"
+    pending_ai_analyses: int = 0
     scanners: List[ScannerHealth]

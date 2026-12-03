@@ -76,14 +76,49 @@ def test_create_and_get_assessment():
     assert del_res.status_code == 200
 
 def test_assessments_and_findings_filters():
-    res = client.get("/api/assessments?status=completed&limit=2")
-    assert res.status_code == 200
-    items = res.json()
-    assert len(items) <= 2
-    assert all(a["status"] == "completed" for a in items)
+    import database
+    from datetime import datetime, timezone
 
-    if items:
-        aid = items[0]["id"]
+    now = datetime.now(timezone.utc).isoformat()
+    aid = "SNT-A-FILT01"
+    database.create_assessment({
+        "id": aid,
+        "name": "Filter Test",
+        "target": "http://127.0.0.1:8000",
+        "normalized_host": "127.0.0.1",
+        "normalized_url": "http://127.0.0.1:8000",
+        "target_type": "url",
+        "scan_profile": "network",
+        "status": "completed",
+        "stage_message": "Done",
+        "progress": 100,
+        "created_at": now,
+        "started_at": now,
+    })
+    database.insert_findings([{
+        "id": "SNT-FILT-F1",
+        "assessment_id": aid,
+        "title": "Open Service Detected on Port 8000",
+        "source_scanner": "Nmap",
+        "check_id": "nmap:service/http",
+        "cve_id": "",
+        "original_severity": "Low",
+        "sentra_priority": "Low",
+        "priority_score": 25,
+        "priority_reason": "Local port",
+        "host": "127.0.0.1",
+        "port": "8000",
+        "evidence": "8000/tcp open http",
+        "created_at": now,
+    }])
+
+    try:
+        res = client.get("/api/assessments?status=completed&limit=2")
+        assert res.status_code == 200
+        items = res.json()
+        assert len(items) <= 2
+        assert all(a["status"] == "completed" for a in items)
+
         f_res = client.get(f"/api/findings?assessment_id={aid}")
         assert f_res.status_code == 200
         assert all(f["assessment_id"] == aid for f in f_res.json())
@@ -92,26 +127,55 @@ def test_assessments_and_findings_filters():
         assert pdf_res.status_code == 200
         assert pdf_res.headers["content-type"] == "application/pdf"
         assert pdf_res.content.startswith(b"%PDF")
+    finally:
+        database.delete_assessment(aid)
 
 def test_review_status_update_and_validation():
-    findings_res = client.get("/api/findings?limit=1")
-    assert findings_res.status_code == 200
-    items = findings_res.json()
-    if not items:
-        return
-    fid = items[0]["id"]
-    orig_status = items[0].get("review_status", "Open")
+    import database
+    from datetime import datetime, timezone
 
-    bad_res = client.patch(f"/api/findings/{fid}/review", json={"review_status": "InvalidStatus"})
-    assert bad_res.status_code == 400
+    now = datetime.now(timezone.utc).isoformat()
+    aid = "SNT-A-REV01"
+    database.create_assessment({
+        "id": aid,
+        "name": "Review Test",
+        "target": "http://127.0.0.1:8000",
+        "normalized_host": "127.0.0.1",
+        "normalized_url": "http://127.0.0.1:8000",
+        "target_type": "url",
+        "scan_profile": "network",
+        "status": "completed",
+        "stage_message": "Done",
+        "progress": 100,
+        "created_at": now,
+        "started_at": now,
+    })
+    database.insert_findings([{
+        "id": "SNT-REV-F1",
+        "assessment_id": aid,
+        "title": "Potentially Sensitive Service Exposed (MySQL on Port 3306)",
+        "source_scanner": "Nmap",
+        "check_id": "nmap:service/mysql",
+        "cve_id": "",
+        "original_severity": "Medium",
+        "sentra_priority": "Medium",
+        "priority_score": 55,
+        "priority_reason": "Local MySQL",
+        "host": "127.0.0.1",
+        "port": "3306",
+        "evidence": "3306/tcp open mysql MySQL 8.0",
+        "created_at": now,
+    }])
 
-    ok_res = client.patch(f"/api/findings/{fid}/review", json={"review_status": "In Progress"})
-    assert ok_res.status_code == 200
-    assert ok_res.json()["review_status"] == "In Progress"
+    try:
+        bad_res = client.patch("/api/findings/SNT-REV-F1/review", json={"review_status": "InvalidStatus"})
+        assert bad_res.status_code == 400
 
-    # Restore original review status
-    restore_res = client.patch(f"/api/findings/{fid}/review", json={"review_status": orig_status})
-    assert restore_res.status_code == 200
+        ok_res = client.patch("/api/findings/SNT-REV-F1/review", json={"review_status": "In Progress"})
+        assert ok_res.status_code == 200
+        assert ok_res.json()["review_status"] == "In Progress"
+    finally:
+        database.delete_assessment(aid)
 
 def test_scan_preserves_findings_when_ai_unavailable(monkeypatch):
     import asyncio
@@ -137,21 +201,21 @@ def test_scan_preserves_findings_when_ai_unavailable(monkeypatch):
     })
     try:
         mock_finding = {
-            "id": "SNT-NMAP-TEST-8000",
+            "id": "SNT-NMAP-TEST-3306",
             "assessment_id": aid,
-            "title": "Open Service Detected on Port 8000 (http)",
-            "description": "Local HTTP server",
+            "title": "Potentially Sensitive Service Exposed (MySQL on Port 3306)",
+            "description": "Local MySQL server",
             "source_scanner": "Nmap",
-            "check_id": "nmap:service/http",
+            "check_id": "nmap:service/mysql",
             "cve_id": "",
-            "original_severity": "Low",
-            "sentra_priority": "Low",
+            "original_severity": "Medium",
+            "sentra_priority": "Medium",
             "host": "127.0.0.1",
-            "port": "8000",
+            "port": "3306",
             "protocol": "tcp",
-            "service": "http",
-            "evidence": "8000/tcp open http",
-            "raw_output": "8000/tcp open http",
+            "service": "mysql",
+            "evidence": "3306/tcp open mysql MySQL 8.0",
+            "raw_output": "3306/tcp open mysql",
             "remediation": "Verify binding",
             "confidence": 1.0,
             "evidence_status": "Supported",
@@ -159,6 +223,7 @@ def test_scan_preserves_findings_when_ai_unavailable(monkeypatch):
             "created_at": now,
         }
         monkeypatch.setattr(job_runner, "run_nmap_scan", lambda _aid, _host: [mock_finding])
+        monkeypatch.setattr(job_runner.config, "AI_PROVIDER", "cloud_only")
         monkeypatch.setattr(job_runner.config, "GEMINI_API_KEY", "")
 
         asyncio.run(job_runner.execute_scan_job(aid))
@@ -170,7 +235,7 @@ def test_scan_preserves_findings_when_ai_unavailable(monkeypatch):
 
         f = client.get(f"/api/assessments/{aid}/findings").json()
         assert len(f) == 1
-        assert f[0]["id"] == "SNT-NMAP-TEST-8000"
+        assert f[0]["id"] == "SNT-NMAP-TEST-3306"
         assert f[0]["ai_analysis"] is None
     finally:
         database.delete_assessment(aid)
@@ -330,15 +395,16 @@ def test_controlled_reassessment_limits_history_and_provider_failure(monkeypatch
     f2 = dict(
         f1,
         id="SNT-REAS-F2",
-        title="Open Service Detected on Port 8000 (http)",
-        port="8000",
-        service="http",
-        original_severity="Low",
-        sentra_priority="Low",
-        evidence="Nmap observed open port 8000/tcp. Service: uvicorn",
+        title="MySQL Service Banner Observed on Port 3306",
+        port="3306",
+        service="mysql",
+        original_severity="Medium",
+        sentra_priority="Medium",
+        evidence="Nuclei observed MySQL banner on 127.0.0.1:3306",
     )
     database.insert_findings([f1, f2])
 
+    monkeypatch.setattr(ai_analyzer.config, "AI_PROVIDER", "cloud_only")
     monkeypatch.setattr(ai_analyzer.config, "GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(ai_analyzer, "get_gemini_client", lambda: object())
 
@@ -347,21 +413,27 @@ def test_controlled_reassessment_limits_history_and_provider_failure(monkeypatch
     def fake_gen(client_obj, prompt):
         prompts_seen.append(prompt)
         step = len(prompts_seen)
-        return json.dumps({
-            "explanation": f"Updated analysis step {step}.",
-            "impact": "Local-only unless bound to 0.0.0.0.",
-            "reason_for_priority": "Medium priority pending bind-address check.",
-            "evidence_sufficient": True,
-            "missing_information": "",
-            "human_review_needed": True,
-            "can_resolve_from_existing_evidence": False,
-            "remediation_ready": True,
-            "decision": "RECOMMEND_REMEDIATION",
-            "decision_reason": f"Reviewed context in iteration {step}.",
-            "remediation": "Set bind-address = 127.0.0.1.",
-            "verification_guidance": "Confirm netstat/ss shows 127.0.0.1:3306.",
-            "confidence": 0.9,
-        }), "gemini-3.5-flash-lite"
+        return {
+            "text": json.dumps({
+                "explanation": f"Updated analysis step {step} via localhost; external accessibility is unknown.",
+                "impact": "Local-only unless bound to 0.0.0.0.",
+                "reason_for_priority": "Medium priority pending bind-address check.",
+                "evidence_sufficient": True,
+                "missing_information": "",
+                "human_review_needed": True,
+                "can_resolve_from_existing_evidence": False,
+                "remediation_ready": True,
+                "decision": "RECOMMEND_REMEDIATION",
+                "decision_reason": f"Reviewed context in iteration {step}.",
+                "remediation": "Set bind-address = 127.0.0.1.",
+                "verification_guidance": "Confirm netstat/ss shows 127.0.0.1:3306.",
+                "confidence": 0.9,
+            }),
+            "model": "gemini-3.5-flash-lite",
+            "input_tokens": 120,
+            "output_tokens": 65,
+            "response_time_ms": 250,
+        }
 
     monkeypatch.setattr(ai_analyzer, "_generate_with_backoff", fake_gen)
 
@@ -378,8 +450,8 @@ def test_controlled_reassessment_limits_history_and_provider_failure(monkeypatch
             assert body["analysis"]["decision"] == "RECOMMEND_REMEDIATION"
             assert len(body["decision_history"]) == i
 
-        # Ensure related stored evidence was included in the prompt
-        assert "Open Service Detected on Port 8000" in prompts_seen[0]
+        # Ensure relevant related stored evidence on port 3306 was included in the prompt
+        assert "MySQL Service Banner Observed on Port 3306" in prompts_seen[0]
 
         # 2. 4th reassessment must be rejected (maximum iteration limit enforced)
         r_limit = client.post(

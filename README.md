@@ -13,8 +13,12 @@ SENTRA is a full-stack security assessment platform built with **FastAPI**, **SQ
   * Validates URLs, domains, and IPv4 addresses, blocks shell metacharacters, and rejects cloud metadata endpoints (`169.254.0.0/16`, `metadata.google.internal`) and reserved ranges.
 * **Deterministic Risk-Prioritization Engine**:
   * Computes `sentra_priority`, `priority_score` (5–100), documented `priority_reason`, and overall system `security_score` (0–100).
-* **Evidence-Grounded Gemini AI Analysis**:
-  * Generates plain-English explanations, realistic security impact, priority reasoning, step-by-step remediation, and verification guidance using the `google-genai` SDK with automatic model fallback (`gemini-3.5-flash` → `gemini-3.5-flash-lite` → `gemini-flash-lite-latest`).
+* **Intelligent Hybrid AI Cascade & Token Optimization**:
+  * **Route A (Deterministic)**: Rule-based, evidence-grounded explanations for straightforward informational observations and incomplete evidence (`0` LLM tokens).
+  * **Route B (Local Ollama First-Level)**: Uses local `qwen3:1.7b` (`http://127.0.0.1:11434`, `think: false`, single-concurrency lock) for routine explanations and guidance, retaining validated sections.
+  * **Route C (Selective Gemini Correction)**: Sends only rejected local sections and validation reasons to Gemini instead of regenerating entire findings.
+  * **Route D/E (Cloud Escalation & Graceful Degradation)**: Routes complex/CVE findings directly to Gemini when configured, caches validated outputs by evidence + policy version, and preserves scanner findings and local results when Gemini quotas are exhausted.
+  * **Operating Modes**: Configurable via `AI_PROVIDER` (`hybrid` default, `local_only`, `cloud_only`).
 * **Assessment History & Comparison**:
   * Compares two assessments to classify findings as **Still Observed**, **Newly Observed**, or **No Longer Observed**.
 * **PDF Assessment Reports**:
@@ -40,11 +44,15 @@ sentra/
 │   │   ├── nmap_scanner.py        # Safe Nmap execution & XML parser
 │   │   └── nuclei_scanner.py      # Safe Nuclei execution & JSONL parser
 │   ├── engine/
-│   │   ├── prioritizer.py         # Deterministic priority & 0–100 security score engine
-│   │   ├── ai_analyzer.py         # Gemini AI analysis & multi-model fallback
-│   │   ├── job_runner.py          # Async background scan job runner
+│   │   ├── prioritizer.py         # Deterministic priority, classification & 0–100 score engine
+│   │   ├── deterministic_analyzer.py # Route A rule-based explanations (0 AI tokens)
+│   │   ├── ollama_client.py       # Local Ollama HTTP client (single-concurrency, 16 GB RAM safe)
+│   │   ├── response_validator.py  # Section-level validation & contradiction guardrails
+│   │   ├── ai_analyzer.py         # Hybrid AI cascade, caching, batching & controlled reassessment
+│   │   ├── job_runner.py          # Async background scan job runner with cancellation
+│   │   ├── benchmark.py           # Routing & token-usage evaluation tool
 │   │   └── report_pdf.py          # ReportLab PDF generator
-│   └── tests/                     # Pytest suite (23 unit & API tests)
+│   └── tests/                     # Pytest suite (unit, API & hybrid cascade tests)
 └── frontend/                      # React 19 + TypeScript + Vite Frontend
     ├── package.json               # Frontend scripts & dependencies
     ├── pnpm-lock.yaml             # Locked frontend dependency graph
@@ -95,15 +103,34 @@ pip install -r requirements.txt
 copy .env.example .env
 ```
 
-Edit `backend/.env` and set your Gemini API key (get one from [Google AI Studio](https://aistudio.google.com/app/apikey)):
+Edit `backend/.env` to configure your AI mode, optional local Ollama settings, and Gemini API key:
 ```ini
 PORT=8000
 HOST=127.0.0.1
+
+# AI Operating Mode: hybrid (default) | local_only | cloud_only
+AI_PROVIDER=hybrid
+AI_ROUTING_STRATEGY=local_first_cascade
+
+# Gemini Cloud AI (get a key at https://aistudio.google.com/app/apikey)
 GEMINI_API_KEY=your_gemini_api_key_here
 GEMINI_MODEL=gemini-3.5-flash
+
+# Local Ollama AI (optional; used automatically in hybrid and local_only modes)
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_MODEL=qwen3:1.7b
+OLLAMA_THINK=false
+OLLAMA_CONTEXT_LENGTH=4096
+OLLAMA_MAX_CONCURRENT_REQUESTS=1
+OLLAMA_KEEP_ALIVE=60s
+
 NMAP_TIMEOUT=180
 NUCLEI_TIMEOUT=240
 ```
+
+* **`hybrid` (Default):** Uses deterministic rules first, local Ollama (`qwen3:1.7b`) for routine findings, and Gemini selectively for rejected sections or complex findings.
+* **`local_only`:** Uses deterministic rules and local Ollama only; no Gemini API key or cloud calls are made.
+* **`cloud_only`:** Uses deterministic rules and Gemini directly (recommended for cloud-hosted deployments where local Ollama is unavailable).
 
 #### SQLite Database Initialization
 No manual migration step is required. Importing or starting `backend/app.py` automatically calls `init_db()`, which creates `backend/data/sentra.db` with the `assessments`, `findings`, and `ai_analyses` tables and indexes.
