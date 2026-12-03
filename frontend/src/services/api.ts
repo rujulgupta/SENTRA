@@ -1,0 +1,264 @@
+// SENTRA API Client Service
+// Directly communicates with the SENTRA FastAPI backend
+
+export interface ScannerHealthItem {
+  name: string;
+  available: boolean;
+  version_or_error: string;
+  executable_path: string | null;
+}
+
+export interface HealthStatus {
+  status: string;
+  ai_configured: boolean;
+  ai_model: string;
+  scanners: ScannerHealthItem[];
+}
+
+export interface ActivityLog {
+  timestamp: string;
+  message: string;
+}
+
+export interface Assessment {
+  id: string;
+  name: string;
+  target: string;
+  normalized_host: string;
+  normalized_url: string;
+  target_type: "domain" | "ip" | "url" | string;
+  scan_profile: "network" | "web" | "comprehensive" | string;
+  status: "queued" | "validating" | "scanning_network" | "scanning_web" | "processing" | "analyzing" | "completed" | "failed" | string;
+  stage_message: string;
+  progress: number;
+  findings_count: number;
+  critical_count: number;
+  high_count: number;
+  medium_count: number;
+  low_count: number;
+  info_count: number;
+  security_score: number;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  scanner_info?: string;
+  error_message?: string;
+  activity_logs?: ActivityLog[];
+}
+
+export interface AIAnalysis {
+  id: string;
+  finding_id: string;
+  explanation: string;
+  impact: string;
+  reason_for_priority: string;
+  remediation: string;
+  verification_guidance: string;
+  confidence: number;
+  next_action: string;
+  model_used: string;
+  created_at: string;
+  trusted_references?: string[];
+}
+
+export interface Finding {
+  id: string;
+  assessment_id: string;
+  title: string;
+  description: string;
+  source_scanner: "nmap" | "nuclei" | "internal" | string;
+  scanner_template?: string;
+  check_id?: string;
+  vulnerability_id?: string | null;
+  cve_id?: string | null;
+  original_severity: "Critical" | "High" | "Medium" | "Low" | "Informational" | string;
+  sentra_priority: "Critical" | "High" | "Medium" | "Low" | "Informational" | string;
+  priority_score: number;
+  priority_rationale?: string;
+  priority_reason?: string;
+  affected_host?: string;
+  host?: string;
+  affected_port?: string | null;
+  port?: string | null;
+  service?: string | null;
+  affected_url?: string | null;
+  raw_evidence?: string;
+  evidence?: string;
+  remediation_guidance?: string | null;
+  remediation?: string | null;
+  ai_analysis_status?: "pending" | "completed" | "failed" | string;
+  confidence_status?: "Supported" | "Needs Verification" | "Inconclusive" | string;
+  evidence_status?: string;
+  references_json?: string;
+  references?: string[];
+  detection_timestamp?: string;
+  created_at: string;
+  ai_analysis?: AIAnalysis | null;
+}
+
+export interface ComparisonItem {
+  id: string;
+  title: string;
+  scanner: string;
+  affected_asset: string;
+  severity_in_1?: string;
+  severity_in_2?: string;
+  priority_in_1?: string;
+  priority_in_2?: string;
+  evidence_summary: string;
+  verification_status: string;
+  status_reason: string;
+}
+
+export interface AssessmentComparison {
+  target: string;
+  assessment_1: {
+    id: string;
+    name: string;
+    date: string;
+    profile: string;
+    findings_count: number;
+    security_score: number;
+  };
+  assessment_2: {
+    id: string;
+    name: string;
+    date: string;
+    profile: string;
+    findings_count: number;
+    security_score: number;
+  };
+  coverage_compatible: boolean;
+  coverage_note: string;
+  still_observed: ComparisonItem[];
+  newly_observed: ComparisonItem[];
+  no_longer_observed: ComparisonItem[];
+  summary: {
+    still_observed_count: number;
+    newly_observed_count: number;
+    no_longer_observed_count: number;
+    remediation_verifiable: number;
+    verification_required: number;
+  };
+}
+
+export interface OverviewStats {
+  total_assessments: number;
+  total_findings: number;
+  severity_distribution: {
+    Critical: number;
+    High: number;
+    Medium: number;
+    Low: number;
+    Informational: number;
+  };
+  unique_targets_count: number;
+  recent_assessments: Assessment[];
+  attention_findings: Finding[];
+}
+
+const API_BASE = "/api";
+
+async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
+  const url = `${API_BASE}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
+  const res = await fetch(url, {
+    headers: {
+      "Content-Type": "application/json",
+      ...options?.headers,
+    },
+    ...options,
+  });
+
+  if (!res.ok) {
+    let errorDetail = `Request failed with status ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data.detail) {
+        errorDetail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+      }
+    } catch {
+      // response wasn't JSON
+    }
+    throw new Error(errorDetail);
+  }
+
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  // Health
+  getHealth: () => request<HealthStatus>("/health"),
+
+  // Stats
+  getStatsOverview: () => request<OverviewStats>("/stats/overview"),
+
+  // Assessments
+  createAssessment: (data: {
+    target: string;
+    name?: string;
+    scan_profile: "network" | "web" | "comprehensive";
+    authorized: boolean;
+  }) =>
+    request<Assessment>("/assessments", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  getAssessments: (params?: { target?: string; status?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.target) q.append("target", params.target);
+    if (params?.status) q.append("status", params.status);
+    if (params?.limit) q.append("limit", params.limit.toString());
+    const queryStr = q.toString() ? `?${q.toString()}` : "";
+    return request<Assessment[]>(`/assessments${queryStr}`);
+  },
+
+  getAssessment: (id: string) => request<Assessment>(`/assessments/${id}`),
+
+  getAssessmentStatus: (id: string) =>
+    request<{
+      id: string;
+      status: string;
+      stage_message: string;
+      progress: number;
+      findings_count: number;
+      activity_logs: ActivityLog[];
+      completed_at: string | null;
+      error_message: string;
+    }>(`/assessments/${id}/status`),
+
+  getAssessmentFindings: (id: string) => request<Finding[]>(`/assessments/${id}/findings`),
+
+  // Findings
+  getFindings: (params?: {
+    assessment_id?: string;
+    severity?: string;
+    priority?: string;
+    limit?: number;
+  }) => {
+    const q = new URLSearchParams();
+    if (params?.assessment_id) q.append("assessment_id", params.assessment_id);
+    if (params?.severity) q.append("severity", params.severity);
+    if (params?.priority) q.append("priority", params.priority);
+    if (params?.limit) q.append("limit", params.limit.toString());
+    const queryStr = q.toString() ? `?${q.toString()}` : "";
+    return request<Finding[]>(`/findings${queryStr}`);
+  },
+
+  getFinding: (id: string) => request<Finding>(`/findings/${id}`),
+
+  analyzeFinding: (id: string) =>
+    request<{ finding_id: string; status: string; analysis: AIAnalysis }>(`/findings/${id}/analyze`, {
+      method: "POST",
+    }),
+
+  // Comparison
+  compareAssessments: (assessment1Id: string, assessment2Id: string) =>
+    request<AssessmentComparison>("/assessments/compare", {
+      method: "POST",
+      body: JSON.stringify({ assessment_1_id: assessment1Id, assessment_2_id: assessment2Id }),
+    }),
+
+  // Reports
+  getReportPdfUrl: (assessmentId: string) => `${API_BASE}/assessments/${assessmentId}/report`,
+};

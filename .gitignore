@@ -1,0 +1,66 @@
+# Python virtual environments & caches
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.Python
+
+# Node / Frontend dependencies & build caches
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+build/
+.vite/
+.cache/
+*.tsbuildinfo
+vite.config.*.timestamp-*
+.pnpm-store/
+
+# Environment variables & secrets (preserve *.env.example)
+.env
+.env.*
+backend/.env
+backend/.env.*
+frontend/.env
+frontend/.env.*
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+
+# Local SQLite databases & generated reports
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+backend/data/
+*.pdf
+reports/
+
+# External scanner binaries & template caches (install locally, do not commit)
+tools/
+*.exe
+*.dll
+*.so
+*.dylib
+nuclei-templates/
+.pdcp/
+.nuclei/
+
+# Logs, temporary files & OS artifacts
+*.log
+logs/
+*-debug.log*
+tmp/
+temp/
+*.tmp
+.tmp-*
+.DS_Store
+Thumbs.db

@@ -1,0 +1,46 @@
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from engine.prioritizer import prioritize_finding, calculate_assessment_summary
+
+def test_prioritize_db_exposure():
+    finding = {
+        "title": "Open Service Detected on Port 3306",
+        "original_severity": "Medium",
+        "port": "3306",
+        "service": "mysql",
+        "evidence_status": "Supported"
+    }
+    prioritized = prioritize_finding(finding)
+    assert prioritized["priority_score"] >= 65
+    assert prioritized["sentra_priority"] in ("High", "Critical")
+    assert "database or administrative protocol" in prioritized["priority_reason"]
+
+def test_prioritize_missing_header_downgrade():
+    finding = {
+        "title": "Missing Content-Security-Policy Header",
+        "original_severity": "High",
+        "port": "443",
+        "service": "https",
+        "evidence_status": "Supported"
+    }
+    prioritized = prioritize_finding(finding)
+    # Missing header is defensive gap, not active RCE, so score is moderated
+    assert prioritized["priority_score"] < 70
+    assert "defensive configuration gap" in prioritized["priority_reason"]
+
+def test_security_score_calculation():
+    findings = [
+        {"sentra_priority": "Critical"},
+        {"sentra_priority": "High"},
+        {"sentra_priority": "Medium"},
+    ]
+    counts, score = calculate_assessment_summary(findings)
+    # Deductions: 100 - (20 + 10 + 5) = 65
+    assert score == 65
+    assert counts["Critical"] == 1
+    assert counts["High"] == 1
+    assert counts["Medium"] == 1
+    assert counts["total"] == 3
