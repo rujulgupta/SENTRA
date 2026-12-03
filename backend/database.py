@@ -760,25 +760,68 @@ def count_reassessments(finding_id: str) -> int:
         ).fetchone()
         return int(row[0]) if row else 0
 
-def get_related_findings_evidence(assessment_id: str, host: str, exclude_finding_id: str, limit: int = 5) -> List[Dict[str, Any]]:
-    """Retrieve related stored findings from the same assessment or target host (read-only)."""
+def get_related_findings_evidence(
+    assessment_id: str,
+    host: str,
+    exclude_finding_id: str,
+    limit: int = 5,
+    port: str = "",
+) -> List[Dict[str, Any]]:
+    """
+    Retrieve related stored findings scoped strictly to the same assessment (or exact
+    host + port when no assessment_id is provided) so unrelated assessments/ports on the
+    same host do not cross-contaminate evidence.
+    """
     with db_session() as conn:
-        rows = conn.execute(
-            """
-            SELECT id, title, source_scanner, check_id, port, service, original_severity, evidence, raw_output, created_at
-            FROM findings
-            WHERE id != ?
-              AND (assessment_id = ? OR host = ?)
-            ORDER BY CASE WHEN assessment_id = ? THEN 0 ELSE 1 END, created_at DESC
-            LIMIT ?
-            """,
-            (exclude_finding_id, assessment_id, host, assessment_id, limit),
-        ).fetchall()
+        if assessment_id:
+            rows = conn.execute(
+                """
+                SELECT id, assessment_id, host, title, source_scanner, check_id, port, service, original_severity, evidence, raw_output, created_at
+                FROM findings
+                WHERE id != ?
+                  AND assessment_id = ?
+                  AND host = ?
+                  AND (? = '' OR port = ?)
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (exclude_finding_id, assessment_id, host, port, port, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, assessment_id, host, title, source_scanner, check_id, port, service, original_severity, evidence, raw_output, created_at
+                FROM findings
+                WHERE id != ?
+                  AND host = ?
+                  AND (? = '' OR port = ?)
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (exclude_finding_id, host, port, port, limit),
+            ).fetchall()
         return [dict(r) for r in rows]
 
 def update_finding_review(finding_id: str, review_status: str):
     with db_session() as conn:
         conn.execute("UPDATE findings SET review_status = ? WHERE id = ?", (review_status, finding_id))
+
+def update_finding_priority(
+    finding_id: str,
+    sentra_priority: str,
+    priority_score: int,
+    priority_reason: str,
+    confidence: float,
+):
+    with db_session() as conn:
+        conn.execute(
+            """
+            UPDATE findings
+            SET sentra_priority = ?, priority_score = ?, priority_reason = ?, confidence = ?
+            WHERE id = ?
+            """,
+            (sentra_priority, int(priority_score), priority_reason, float(confidence), finding_id),
+        )
 
 def delete_assessment(assessment_id: str) -> bool:
     with db_session() as conn:

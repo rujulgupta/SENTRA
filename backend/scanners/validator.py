@@ -120,6 +120,37 @@ def validate_and_normalize_target(raw_target: str, allow_local: bool = True) -> 
 
     return target_type, normalized_host, normalized_url, display_target
 
+def extract_target_scope_ports(
+    raw_target: str,
+    normalized_url: Optional[str],
+    target_type: str,
+    scan_profile: str = "comprehensive",
+) -> Optional[str]:
+    """
+    Determine explicit Nmap port scope so URL/application assessments (e.g. http://127.0.0.1:3000)
+    do not sweep unrelated host services (such as 3306 or 8000), while host-level targets
+    preserve full DEFAULT_PORTS network discovery.
+    """
+    raw = (raw_target or "").strip()
+    profile = (scan_profile or "comprehensive").lower()
+    if target_type == "url" and normalized_url:
+        # Preserve host-level network discovery when user explicitly selects the 'network' profile
+        if profile == "network":
+            return None
+        parsed = urlparse(normalized_url)
+        if parsed.port:
+            return str(parsed.port)
+        return "80,443"
+
+    # Non-URL host:port notation (e.g. 127.0.0.1:3000 or localhost:8000)
+    if ":" in raw and not raw.startswith("["):
+        maybe_port = raw.rsplit(":", 1)[1].split("/", 1)[0]
+        if maybe_port.isdigit():
+            return maybe_port
+
+    return None
+
+
 def _verify_ip_safety(host: str, allow_local: bool = True):
     """Resolve host to IP address and verify it is not in a prohibited network."""
     try:

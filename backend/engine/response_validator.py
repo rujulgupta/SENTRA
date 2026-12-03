@@ -9,7 +9,11 @@ selectively corrected or flagged for human review.
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
-from engine.prioritizer import classify_finding, get_deployment_context
+from engine.prioritizer import (
+    analyze_manual_verification_context,
+    classify_finding,
+    get_deployment_context,
+)
 
 ALLOWED_DECISIONS = (
     "RECOMMEND_REMEDIATION",
@@ -46,8 +50,9 @@ def extract_ground_truth(finding: Dict[str, Any], extra_context: str = "") -> Di
     title = str(finding.get("title", ""))
     cve_id = str(finding.get("cve_id") or finding.get("vulnerability_id") or "").strip()
     evidence_status = str(finding.get("evidence_status", "Supported"))
-    classification = finding.get("classification") or classify_finding(finding)
+    classification = finding.get("classification") or classify_finding(finding, extra_context=extra_context)
     deployment_context = finding.get("deployment_context") or get_deployment_context(host)
+    manual_info = analyze_manual_verification_context(finding, extra_context=extra_context)
 
     # Known CVEs present in authoritative input
     known_cves: Set[str] = set()
@@ -63,6 +68,7 @@ def extract_ground_truth(finding: Dict[str, Any], extra_context: str = "") -> Di
         "host": host,
         "port": port,
         "title": title,
+        "evidence": evidence,
         "scanner": str(finding.get("source_scanner", "")),
         "severity": str(finding.get("original_severity", "Informational")),
         "priority": str(finding.get("sentra_priority", "Informational")),
@@ -73,21 +79,37 @@ def extract_ground_truth(finding: Dict[str, Any], extra_context: str = "") -> Di
         "is_verified": classification == "Verified Vulnerability",
         "is_high_risk": str(finding.get("sentra_priority", "")) in ("Critical", "High"),
         "extra_context": extra_context.strip(),
+        "manual_context": manual_info["manual_context"],
+        "related_observations": manual_info["related_observations"],
+        "has_manual_localhost_listener": manual_info["has_manual_localhost_listener"],
+        "has_manual_external_exposure": manual_info["has_manual_external_exposure"],
+        "is_localhost_bound": (
+            (deployment_context == "local" or manual_info["has_manual_localhost_listener"])
+            and not manual_info["has_manual_external_exposure"]
+        ),
     }
 
 
 def _has_unsupported_localhost_claim(text: str, facts: Dict[str, Any]) -> Optional[str]:
-    if facts["deployment_context"] != "local":
+    if not (facts.get("is_localhost_bound") or facts["deployment_context"] == "local"):
         return None
-    # Allow explicit negative caveats or uncertainty qualifiers
+    if facts.get("has_manual_external_exposure"):
+        return None
+    # Allow explicit negative caveats, conditional clauses, or uncertainty qualifiers
     sanitized = re.sub(
-        r"(?:does\s+not|cannot|doesn't|do\s+not|not|unable\s+to)\s+(?:prove|mean|guarantee|confirm|establish)[^.!\n]*",
+        r"\b(?:does\s+not|cannot|doesn't|do\s+not|not|unable\s+to|no\s+evidence\s+(?:of|that))\s+(?:prove|mean|guarantee|confirm|establish|show)\b[^.!\n]*",
         "",
         text,
         flags=re.IGNORECASE,
     )
     sanitized = re.sub(
-        r"(?:whether|if)\s+[^.!\n]*(?:is\s+unknown|cannot\s+be\s+determined|remains\s+unknown)[^.!\n]*",
+        r"(?:whether|if|unless)[^.!\n]*(?:is\s+unknown|cannot\s+be\s+determined|remains\s+unknown|reverse\s+proxy|forwarded|external|0\.0\.0\.0)[^.!\n]*",
+        "",
+        sanitized,
+        flags=re.IGNORECASE,
+    )
+    sanitized = re.sub(
+        r"\bwithout\s+(?:supporting\s+)?(?:external\s+)?(?:evidence|proof|testing|verification)\b[^.!\n]*",
         "",
         sanitized,
         flags=re.IGNORECASE,
@@ -103,8 +125,21 @@ def _has_unsupported_localhost_claim(text: str, facts: Dict[str, Any]) -> Option
     for pat in inaccessibility_patterns:
         if re.search(pat, sanitized, re.IGNORECASE):
             return (
-                "Localhost reachability does not prove the service is inaccessible through "
-                "other network interfaces (external accessibility is unknown)."
+                "Localhost reachability or single-listener 127.0.0.1 binding does not prove absence of "
+                "external exposure via reverse proxies, port forwarding, or other interfaces (external accessibility is unknown)."
+            )
+
+    external_exposure_patterns = (
+        r"\bexternally\s+(?:accessible|reachable|exposed)\b",
+        r"\b(?:accessible|reachable)\s+(?:externally|from\s+(?:the\s+)?internet|from\s+external\s+(?:networks|hosts|clients))\b",
+        r"\bpublicly\s+(?:exposed|accessible|reachable)\b",
+        r"\bexposed\s+to\s+the\s+(?:internet|public|outside)\b",
+    )
+    for pat in external_exposure_patterns:
+        if re.search(pat, sanitized, re.IGNORECASE):
+            return (
+                "Do not claim external or internet accessibility without supporting external-reachability evidence; "
+                "localhost/127.0.0.1 evidence shows localhost-only binding for the observed listener at that time."
             )
 
     lan_or_network_patterns = (
@@ -137,7 +172,9 @@ def _has_unsupported_urgency_or_criticality(text: str, facts: Dict[str, Any]) ->
     if priority in ("Informational", "Low", "Medium"):
         overstated = (
             r"\bcritical\s+(?:priority|urgency|severity|emergency)\b",
+            r"\bservice\s+is\s+critical\b",
             r"\bimmediate\s+critical\s+(?:risk|action)\b",
+            r"\bimmediate\s+attention\b",
             r"\bhighest\s+urgency\b",
         )
         for pat in overstated:
@@ -146,9 +183,9 @@ def _has_unsupported_urgency_or_criticality(text: str, facts: Dict[str, Any]) ->
     return None
 
 
-def _has_false_safety_claim(text: str) -> Optional[str]:
+def _has_false_safety_claim(text: str, facts: Optional[Dict[str, Any]] = None) -> Optional[str]:
     sanitized = re.sub(
-        r"(?:does\s+not|cannot|doesn't)\s+(?:prove|mean|guarantee)[^.!\n]*",
+        r"\b(?:does\s+not|cannot|doesn't|must\s+not|should\s+not|never|not)\s+(?:prove|mean|guarantee|mark|consider|treat|close|resolve)\b[^.!\n]*",
         "",
         text,
         flags=re.IGNORECASE,
@@ -162,6 +199,38 @@ def _has_false_safety_claim(text: str) -> Optional[str]:
     for pat in patterns:
         if re.search(pat, sanitized, re.IGNORECASE):
             return "Absence of confirmed vulnerabilities in a scan does not prove that no vulnerabilities exist."
+
+    resolved_patterns = (
+        r"\b(?:vulnerability|finding|issue|exposure)\s+(?:is|now|considered|marked(?:\s+as)?)\s+(?:resolved|fixed|closed|remediated|a\s+false\s+positive)\b",
+        r"\b(?:is|was)\s+resolved\s+(?:because|since|as|due\s+to|by)\b[^.\n]{0,70}\b(?:127\.0\.0\.1|localhost|loopback)\b",
+        r"\bcan\s+be\s+(?:marked\s+(?:as\s+)?)?(?:resolved|closed|dismissed|ignored)\b",
+        r"\bno\s+(?:longer\s+(?:a\s+)?(?:vulnerability|vulnerable|an?\s+issue)|remediation\s+(?:is\s+)?(?:needed|required))\b",
+    )
+    for pat in resolved_patterns:
+        if re.search(pat, sanitized, re.IGNORECASE):
+            return (
+                "Cannot mark a finding resolved, fixed, or safe to close merely because the observed listener is bound to localhost/127.0.0.1."
+            )
+    return None
+
+
+def _has_unrelated_observation_as_proof(text: str, facts: Dict[str, Any]) -> Optional[str]:
+    title_low = str(facts.get("title", "")).lower()
+    if "robots" in title_low:
+        return None
+    sanitized = re.sub(
+        r"\brobots\.txt\b[^.!\n]*(?:unrelated|does\s+not\s+prove|cannot\s+confirm|not\s+proof|informational\s+only)[^.!\n]*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    unrelated_proof_patterns = (
+        r"\brobots\.txt\b[^.\n]{0,85}\b(?:confirms?|proves?|shows?|indicates?|demonstrates?|establishes?)\b[^.\n]{0,65}\b(?:vulnerab|metrics|prometheus|expos|exploit)",
+        r"\b(?:confirm(?:ed|s)?|prov(?:ed|es?)|vulnerab\w*)\b[^.\n]{0,75}\b(?:due\s+to|because\s+of|from|via)\s+(?:the\s+)?(?:presence\s+of\s+)?robots\.txt\b",
+    )
+    for pat in unrelated_proof_patterns:
+        if re.search(pat, sanitized, re.IGNORECASE):
+            return "Related informational observations such as robots.txt cannot be used as proof that the assessed endpoint is vulnerable."
     return None
 
 
@@ -185,6 +254,20 @@ def _has_invented_cve_or_false_confirmation(text: str, facts: Dict[str, Any]) ->
                 prefix = text[max(0, m.start() - 25):m.start()].lower()
                 if not re.search(r"\b(?:not|no|neither|nor|never)\b", prefix):
                     return "Cannot claim a confirmed vulnerability or successful exploitation without independent proof."
+
+        # Reject claims that authentication is disabled/missing unless scanner evidence or extra_context says so
+        evidence_and_ctx = f"{facts.get('title', '')} {facts.get('evidence', '')} {facts.get('extra_context', '')}".lower()
+        auth_markers = ("unauthenticated", "no authentication", "anonymous", "passwordless", "without authentication")
+        if not any(m in evidence_and_ctx for m in auth_markers):
+            false_auth_patterns = (
+                r"\b(?:no\s+authentication\s+(?:is\s+)?(?:required|configured|enabled)|authentication\s+is\s+disabled)\b",
+                r"\ballows?\s+unauthenticated\s+access\b",
+            )
+            for pat in false_auth_patterns:
+                for m in re.finditer(pat, text, re.IGNORECASE):
+                    prefix = text[max(0, m.start() - 35):m.start()].lower()
+                    if not re.search(r"\b(?:if|whether|unless|unknown|may|could|might|without\s+knowing)\b", prefix):
+                        return "Authentication requirements are not established in scanner evidence; do not claim authentication is disabled."
     return None
 
 
@@ -252,8 +335,9 @@ def validate_sections(
     else:
         reason = (
             _has_unsupported_localhost_claim(exp, facts)
-            or _has_false_safety_claim(exp)
+            or _has_false_safety_claim(exp, facts)
             or _has_invented_cve_or_false_confirmation(exp, facts)
+            or _has_unrelated_observation_as_proof(exp, facts)
             or _has_unsupported_urgency_or_criticality(exp, facts)
         )
         if reason:
@@ -268,8 +352,9 @@ def validate_sections(
     else:
         reason = (
             _has_unsupported_localhost_claim(imp, facts)
-            or _has_false_safety_claim(imp)
+            or _has_false_safety_claim(imp, facts)
             or _has_invented_cve_or_false_confirmation(imp, facts)
+            or _has_unrelated_observation_as_proof(imp, facts)
             or _has_unsupported_urgency_or_criticality(imp, facts)
         )
         if not reason:
@@ -289,7 +374,7 @@ def validate_sections(
         reason = (
             _has_unsafe_remediation(rem)
             or _has_unsupported_localhost_claim(rem, facts)
-            or _has_false_safety_claim(rem)
+            or _has_false_safety_claim(rem, facts)
         )
         if reason:
             report.rejected_sections["remediation"] = reason
@@ -334,6 +419,10 @@ def validate_sections(
         report.rejected_sections["decision"] = "Cannot recommend remediation when scanner evidence is insufficient."
     elif (facts["is_high_risk"] and not facts["is_verified"]) and raw_dec == "RECOMMEND_REMEDIATION" and not dec_reason:
         report.rejected_sections["decision"] = "Decision requires concise evidence-based rationale."
+    elif _has_false_safety_claim(dec_reason, facts):
+        report.rejected_sections["decision"] = _has_false_safety_claim(dec_reason, facts) or "Decision rationale cannot mark an unverified or localhost finding resolved."
+    elif facts.get("has_manual_localhost_listener") and not facts.get("is_verified") and raw_dec == "REVIEW_EXISTING_EVIDENCE":
+        report.rejected_sections["decision"] = "Manual verification context is already supplied; request human verification of unconfirmed conditions or recommend defensive hardening."
     else:
         report.valid_sections["decision"] = raw_dec
         report.valid_sections["decision_reason"] = dec_reason or str(finding.get("priority_reason", ""))
@@ -374,7 +463,8 @@ def detect_contradictions(sections: Dict[str, Any], facts: Dict[str, Any]) -> Li
     if "external accessibility is unknown" in exp and ("zero external risk" in imp or "no external exposure" in imp):
         contradictions.append("Contradiction: explanation states external accessibility is unknown while impact claims zero external risk.")
 
-    if facts.get("deployment_context") == "local" and _has_unsupported_localhost_claim(f"{exp} {imp}", facts):
-        contradictions.append("Contradiction: merged text claims localhost proves no external access.")
+    if (facts.get("is_localhost_bound") or facts.get("deployment_context") == "local") and not facts.get("has_manual_external_exposure"):
+        if _has_unsupported_localhost_claim(f"{exp} {imp}", facts):
+            contradictions.append("Contradiction: merged text makes unsupported localhost or external accessibility claim.")
 
     return contradictions

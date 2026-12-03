@@ -5,7 +5,11 @@ from pathlib import Path
 # Add backend directory to path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scanners.validator import validate_and_normalize_target, ValidationError
+from scanners.validator import (
+    validate_and_normalize_target,
+    extract_target_scope_ports,
+    ValidationError,
+)
 
 def test_valid_domain():
     ttype, host, url, disp = validate_and_normalize_target("example.com")
@@ -49,3 +53,11 @@ def test_command_injection_attempt():
 def test_empty_target():
     with pytest.raises(ValidationError):
         validate_and_normalize_target("")
+
+
+def test_extract_target_scope_ports():
+    assert extract_target_scope_ports("http://127.0.0.1:3000", "http://127.0.0.1:3000", "url", "comprehensive") == "3000"
+    assert extract_target_scope_ports("https://example.com", "https://example.com", "url", "comprehensive") == "80,443"
+    assert extract_target_scope_ports("127.0.0.1:8080", "http://127.0.0.1:8080", "ip", "network") == "8080"
+    assert extract_target_scope_ports("127.0.0.1", "http://127.0.0.1", "ip", "network") is None
+    assert extract_target_scope_ports("localhost", "http://localhost", "local", "comprehensive") is None

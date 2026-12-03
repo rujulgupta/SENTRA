@@ -18,8 +18,8 @@ DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DB_PATH}")
 # AI Operating Modes & Routing Policy
 AI_PROVIDER = os.getenv("AI_PROVIDER", "hybrid").strip().lower()  # hybrid | local_only | cloud_only
 AI_ROUTING_STRATEGY = os.getenv("AI_ROUTING_STRATEGY", "local_first_cascade").strip().lower()
-PROMPT_VERSION = "v2.1"
-VALIDATION_POLICY_VERSION = "v2.0"
+PROMPT_VERSION = "v2.3"
+VALIDATION_POLICY_VERSION = "v2.2"
 
 # Gemini Cloud AI
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")

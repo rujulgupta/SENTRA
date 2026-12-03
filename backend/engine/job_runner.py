@@ -1,6 +1,7 @@
 import asyncio
+import inspect
 import logging
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 import config
 from database import (
     update_assessment_status,
@@ -8,6 +9,7 @@ from database import (
     update_assessment_summary,
     get_assessment,
 )
+from scanners.validator import extract_target_scope_ports
 from scanners.nmap_scanner import run_nmap_scan, ScannerExecutionError, ScannerNotAvailableError
 from scanners.nuclei_scanner import run_nuclei_scan, NucleiExecutionError, NucleiNotAvailableError
 from engine.prioritizer import prioritize_finding, calculate_assessment_summary
@@ -49,6 +51,43 @@ def _is_cancelled(assessment_id: str) -> bool:
     current = get_assessment(assessment_id)
     return bool(current and current.get("status") == "cancelled")
 
+def _invoke_nmap(assessment_id: str, host: str, scoped_ports: Optional[str]) -> List[Dict[str, Any]]:
+    params = inspect.signature(run_nmap_scan).parameters
+    if "ports" in params:
+        return run_nmap_scan(assessment_id, host, ports=scoped_ports)
+    return run_nmap_scan(assessment_id, host)
+
+
+def _invoke_nuclei(assessment_id: str, url: str, scan_profile: str) -> List[Dict[str, Any]]:
+    params = inspect.signature(run_nuclei_scan).parameters
+    if "scan_profile" in params:
+        return run_nuclei_scan(assessment_id, url, scan_profile=scan_profile)
+    return run_nuclei_scan(assessment_id, url)
+
+
+def filter_findings_by_target_scope(
+    findings: List[Dict[str, Any]],
+    scoped_ports: Optional[str],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Separate application-scoped findings from unrelated host-level Nmap observations
+    when the target explicitly specifies an application URL/port scope.
+    Returns (in_scope_findings, excluded_host_findings).
+    """
+    if not scoped_ports:
+        return findings, []
+    allowed = {p.strip() for p in scoped_ports.split(",") if p.strip()}
+    in_scope: List[Dict[str, Any]] = []
+    excluded_host: List[Dict[str, Any]] = []
+    for f in findings:
+        f_port = str(f.get("port") or "").strip()
+        if str(f.get("source_scanner", "")).lower() == "nmap" and f_port and f_port not in allowed:
+            excluded_host.append(f)
+        else:
+            in_scope.append(f)
+    return in_scope, excluded_host
+
+
 async def execute_scan_job(assessment_id: str):
     """
     Background worker function that executes Nmap and/or Nuclei,
@@ -63,6 +102,12 @@ async def execute_scan_job(assessment_id: str):
     host = assessment["normalized_host"]
     url = assessment.get("normalized_url")
     profile = assessment["scan_profile"]  # 'network' | 'web' | 'comprehensive'
+    scoped_ports = extract_target_scope_ports(
+        assessment.get("target", ""),
+        url,
+        assessment.get("target_type", "domain"),
+        scan_profile=profile,
+    )
 
     findings: List[Dict[str, Any]] = []
     scanner_metadata: Dict[str, Any] = {}
@@ -93,10 +138,14 @@ async def execute_scan_job(assessment_id: str):
             )
             try:
                 loop = asyncio.get_running_loop()
-                nmap_findings = await loop.run_in_executor(None, run_nmap_scan, assessment_id, host)
+                nmap_findings = await loop.run_in_executor(None, _invoke_nmap, assessment_id, host, scoped_ports)
                 findings.extend(nmap_findings)
-                scanner_metadata["nmap"] = {"status": "success", "findings": len(nmap_findings)}
-                logger.info("Nmap discovered %d open services for %s", len(nmap_findings), host)
+                scanner_metadata["nmap"] = {
+                    "status": "success",
+                    "findings": len(nmap_findings),
+                    "scoped_ports": scoped_ports or "default",
+                }
+                logger.info("Nmap discovered %d open services for %s (ports=%s)", len(nmap_findings), host, scoped_ports or "default")
             except (ScannerNotAvailableError, ScannerExecutionError) as e:
                 err_str = f"Port discovery failed: {e}"
                 logger.warning(err_str)
@@ -115,10 +164,10 @@ async def execute_scan_job(assessment_id: str):
             )
             try:
                 loop = asyncio.get_running_loop()
-                nuclei_findings = await loop.run_in_executor(None, run_nuclei_scan, assessment_id, url)
+                nuclei_findings = await loop.run_in_executor(None, _invoke_nuclei, assessment_id, url, profile)
                 findings.extend(nuclei_findings)
-                scanner_metadata["nuclei"] = {"status": "success", "findings": len(nuclei_findings)}
-                logger.info("Nuclei identified %d findings for %s", len(nuclei_findings), url)
+                scanner_metadata["nuclei"] = {"status": "success", "findings": len(nuclei_findings), "profile": profile}
+                logger.info("Nuclei identified %d findings for %s (%s profile)", len(nuclei_findings), url, profile)
             except (NucleiNotAvailableError, NucleiExecutionError) as e:
                 err_str = f"Website check failed: {e}"
                 logger.warning(err_str)
@@ -136,6 +185,14 @@ async def execute_scan_job(assessment_id: str):
             stage_message="Normalizing findings and calculating risk priority scores"
         )
         await asyncio.sleep(0.2)
+
+        in_scope_findings, excluded_host = filter_findings_by_target_scope(findings, scoped_ports)
+        if excluded_host:
+            scanner_metadata["scope_filter"] = {
+                "scoped_ports": scoped_ports,
+                "excluded_unrelated_host_services": len(excluded_host),
+            }
+            findings = in_scope_findings
 
         # Apply deterministic risk prioritizer and sort highest priority first
         prioritized_findings = sorted(

@@ -1005,27 +1005,6 @@ def test_uncached_both_ai_providers_unavailable_graceful_preservation_and_retry(
 
     nmap_findings = [
         {
-            "id": "SNT-UNC-3306",
-            "assessment_id": aid,
-            "title": "Potentially Sensitive Service Exposed (MySQL on Port 3306)",
-            "description": "MySQL detected on port 3306.",
-            "source_scanner": "Nmap",
-            "check_id": "nmap:service/mysql",
-            "cve_id": "",
-            "original_severity": "Medium",
-            "host": "127.0.0.1",
-            "port": "3306",
-            "protocol": "tcp",
-            "service": "mysql",
-            "evidence": "Nmap observed open port 3306/tcp. Service: mysql unique-uncached-outage-check",
-            "raw_output": "3306/tcp open mysql",
-            "remediation": "Verify bind-address.",
-            "confidence": 1.0,
-            "evidence_status": "Supported",
-            "review_status": "Open",
-            "created_at": now,
-        },
-        {
             "id": "SNT-UNC-8000",
             "assessment_id": aid,
             "title": "Open Service Detected on Port 8000 (http)",
@@ -1048,6 +1027,28 @@ def test_uncached_both_ai_providers_unavailable_graceful_preservation_and_retry(
         },
     ]
     nuclei_findings = [
+        {
+            "id": "SNT-UNC-3306",
+            "assessment_id": aid,
+            "title": "Prometheus Metrics - Detect",
+            "description": "Prometheus metrics endpoint exposed.",
+            "source_scanner": "Nuclei",
+            "check_id": "prometheus-metrics",
+            "cve_id": "",
+            "original_severity": "Medium",
+            "host": "127.0.0.1",
+            "port": "8000",
+            "protocol": "tcp",
+            "service": "http",
+            "evidence": "Matched endpoint: http://127.0.0.1:8000/metrics unique-uncached-outage-check",
+            "raw_output": "{}",
+            "remediation": "Restrict metrics access.",
+            "confidence": 0.95,
+            "evidence_status": "Supported",
+            "review_status": "Open",
+            "created_at": now,
+        },
+    ] + [
         {
             "id": f"SNT-UNC-NUC{i}",
             "assessment_id": aid,
@@ -1252,3 +1253,453 @@ def test_cached_reuse_does_not_inflate_fresh_local_validation_rate(monkeypatch):
         database.delete_assessment(aid1)
         database.delete_assessment(aid2)
         database.delete_assessment(aid3)
+
+
+def test_validator_rejects_unverified_auth_disabled_and_urgency_inflation():
+    finding = _mysql_local_finding("SNT-A-VAL-AUTH1", "SNT-VAL-3306")
+    raw_bad = {
+        "explanation": "MySQL 8.0.35 detected on 127.0.0.1:3306 and authentication is disabled on this port.",
+        "impact": "This service is critical because it runs unauthenticated.",
+        "reason_for_priority": "Requires immediate attention due to missing authentication.",
+        "evidence_sufficient": True,
+        "missing_information": "Listening interface unknown.",
+        "human_review_needed": True,
+        "decision": "REQUEST_HUMAN_REVIEW",
+        "decision_reason": "Verify MySQL configuration.",
+        "remediation": "1. Bind MySQL to 127.0.0.1.\n2. Enable authentication.",
+        "verification_guidance": "Run SHOW VARIABLES LIKE 'bind_address'.",
+    }
+    report = validate_sections(raw_bad, finding)
+    assert report.route_outcome != "valid"
+    assert "explanation" in report.rejected_sections
+    assert "impact" in report.rejected_sections
+    assert "authentication" in report.rejected_sections["explanation"].lower()
+
+
+def test_incorrect_local_ai_selective_correction_vs_local_only(monkeypatch):
+    aid = _make_assessment("SNT-A-LOC-HYB1")
+    try:
+        finding = _mysql_local_finding(aid, "SNT-LOC-3306", suffix="hybrid-check")
+        database.insert_findings([finding])
+
+        bad_local_payload = json.dumps({
+            "explanation": "MySQL on 127.0.0.1:3306 has no authentication required and is publicly exposed to the internet.",
+            "impact": "Service is critical and attackers on the internet can dump all databases immediately.",
+            "reason_for_priority": "Medium priority because MySQL is open on localhost.",
+            "evidence_sufficient": True,
+            "missing_information": "Bind address and user privileges need verification.",
+            "human_review_needed": True,
+            "can_resolve_from_existing_evidence": False,
+            "remediation_ready": True,
+            "decision": "REQUEST_HUMAN_REVIEW",
+            "decision_reason": "Review MySQL bind-address and auth rules.",
+            "remediation": "1. Ensure bind-address is set to 127.0.0.1.\n2. Enforce strong MySQL authentication.",
+            "verification_guidance": "Inspect my.cnf and mysql.user grants.",
+            "confidence": 0.8,
+        })
+
+        monkeypatch.setattr(
+            ai_analyzer,
+            "generate_local_analysis",
+            lambda _p: {
+                "text": bad_local_payload,
+                "model": "qwen3:1.7b",
+                "prompt_tokens": 120,
+                "eval_tokens": 80,
+                "response_time_ms": 210,
+            },
+        )
+        monkeypatch.setattr(config, "AI_PROVIDER", "hybrid")
+        monkeypatch.setattr(config, "GEMINI_API_KEY", "test-key-present")
+        monkeypatch.setattr(ai_analyzer, "get_gemini_client", lambda: object())
+
+        gemini_calls = []
+
+        def fake_gemini(client_obj, prompt):
+            gemini_calls.append(prompt)
+            return {
+                "text": json.dumps({
+                    "explanation": "Nmap detected MySQL 8.0.35 on 127.0.0.1:3306; this proves local reachability only, while external bind scope and authentication status are not established by the passive banner.",
+                    "impact": "If MySQL binds beyond loopback or uses weak credentials, local or adjacent processes could access database contents.",
+                }),
+                "model": "gemini-3.5-flash-lite",
+                "input_tokens": 90,
+                "output_tokens": 42,
+                "response_time_ms": 350,
+            }
+
+        monkeypatch.setattr(ai_analyzer, "_generate_with_backoff", fake_gemini)
+
+        hybrid_res = ai_analyzer.analyze_finding_with_ai(finding, force_refresh=True)
+        assert len(gemini_calls) == 1
+        assert hybrid_res["processing_status"] == "CLOUD_CORRECTED"
+        assert hybrid_res["provider_used"] == "hybrid"
+        assert "authentication" in hybrid_res["explanation"].lower()
+        assert "publicly exposed" not in hybrid_res["explanation"].lower()
+
+        # In local_only mode, zero Gemini calls should be made even if local sections fail validation
+        gemini_calls.clear()
+        monkeypatch.setattr(config, "AI_PROVIDER", "local_only")
+        local_only_res = ai_analyzer.analyze_finding_with_ai(finding, force_refresh=True)
+        assert len(gemini_calls) == 0
+        assert local_only_res["provider_used"] in ("deterministic", "hybrid", "local", "ollama")
+        assert "publicly exposed" not in local_only_res["explanation"].lower()
+    finally:
+        database.delete_assessment(aid)
+
+
+def test_deterministic_specific_guidance_and_unverified_missing_info(monkeypatch):
+    from engine.deterministic_analyzer import build_deterministic_analysis
+
+    missing_hdr = prioritize_finding({
+        "id": "SNT-HDR-DET1",
+        "title": "HTTP Missing Security Headers",
+        "category": "Security Misconfiguration",
+        "original_severity": "Low",
+        "host": "127.0.0.1",
+        "evidence": "Matched endpoint: http://127.0.0.1:3000/\nObserved matchers: content-security-policy, permissions-policy",
+        "evidence_status": "Supported",
+    })
+    hdr_analysis = build_deterministic_analysis(missing_hdr)
+    assert "content-security-policy" in hdr_analysis["explanation"].lower()
+    assert "permissions-policy" in hdr_analysis["remediation"].lower()
+
+    tech = prioritize_finding({
+        "id": "SNT-TECH-DET1",
+        "title": "Technology Detection (tech-detect:wappalyzer)",
+        "category": "Technology Fingerprint",
+        "check_id": "tech-detect",
+        "original_severity": "Informational",
+        "host": "127.0.0.1",
+        "evidence": "Detected technologies: Express, Angular via tech-detect",
+        "evidence_status": "Supported",
+    })
+    tech_analysis = build_deterministic_analysis(tech)
+    assert "fingerprint" in tech_analysis["explanation"].lower() or "version" in tech_analysis["remediation"].lower()
+
+    ssh = prioritize_finding({
+        "id": "SNT-SSH-DET1",
+        "title": "Exposed Port 22 (ssh)",
+        "category": "Open Port / Service",
+        "original_severity": "Informational",
+        "host": "127.0.0.1",
+        "port": "22",
+        "service": "ssh",
+        "evidence": "22/tcp open ssh OpenSSH 9.6",
+        "evidence_status": "Supported",
+    })
+    ssh_analysis = build_deterministic_analysis(ssh)
+    assert "sshd" in ssh_analysis["remediation"].lower() or "passwordauthentication" in ssh_analysis["remediation"].lower()
+
+    # analyze_finding_with_ai / _save_final_analysis must populate missing_information when an unverified Potential Vulnerability omits it
+    aid = _make_assessment("SNT-A-SAVE-MISSING1")
+    try:
+        cve_finding = prioritize_finding({
+            "id": "SNT-CVE-UNVER1",
+            "assessment_id": aid,
+            "title": "Possible Apache httpd CVE-2023-25690",
+            "category": "Web Vulnerability",
+            "source_scanner": "Nuclei",
+            "check_id": "apache-banner",
+            "cve_id": "CVE-2023-25690",
+            "original_severity": "High",
+            "host": "127.0.0.1",
+            "port": "8080",
+            "protocol": "tcp",
+            "service": "http",
+            "evidence": "Server banner: Apache/2.4.55 detected on http://127.0.0.1:8080 (unique-missing-info-test)",
+            "raw_output": "{}",
+            "remediation": "Verify patch status.",
+            "confidence": 0.7,
+            "evidence_status": "Supported",
+            "review_status": "Open",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        database.insert_findings([cve_finding])
+        monkeypatch.setattr(config, "AI_PROVIDER", "local_only")
+        monkeypatch.setattr(
+            ai_analyzer,
+            "generate_local_analysis",
+            lambda _p: {
+                "text": json.dumps({
+                    "explanation": "Banner matches Apache/2.4.55 on port 8080; exploitation of CVE-2023-25690 was not demonstrated.",
+                    "impact": "Potential proxy-related issue if vulnerable rewrite rules exist.",
+                    "reason_for_priority": "Ranked by server version banner pending exploit proof.",
+                    "evidence_sufficient": True,
+                    "missing_information": "",
+                    "human_review_needed": True,
+                    "can_resolve_from_existing_evidence": False,
+                    "remediation_ready": True,
+                    "decision": "REQUEST_HUMAN_REVIEW",
+                    "decision_reason": "Verify patch level and configuration.",
+                    "remediation": "1. Check httpd -v and distro package changelog.\n2. Patch Apache if unpatched.",
+                    "verification_guidance": "Verify installed Apache package version.",
+                    "confidence": 0.7,
+                }),
+                "model": "qwen3:1.7b",
+                "prompt_tokens": 140,
+                "eval_tokens": 90,
+                "response_time_ms": 220,
+            },
+        )
+        saved = ai_analyzer.analyze_finding_with_ai(cve_finding, force_refresh=True)
+        assert saved["missing_information"].strip() != ""
+        assert "not proven" in saved["missing_information"].lower() or "verification" in saved["missing_information"].lower()
+    finally:
+        database.delete_assessment(aid)
+
+
+def test_prometheus_manual_evidence_localhost_binding_and_robots_rejection():
+    ps_manual = (
+        "Manually verified / user-provided evidence:\n"
+        "LocalAddress: 127.0.0.1\nLocalPort: 3000\nState: Listen\n\n"
+        "Relevant stored observations on same target/port (adjacent context ONLY — NOT proof of this vulnerability):\n"
+        "- [Nuclei] Robots.txt Detect (port 3000, severity Informational) [Informational surface observation only — NOT proof of vulnerability]: /robots.txt"
+    )
+    prom = prioritize_finding({
+        "id": "SNT-PROM-VAL1",
+        "title": "Prometheus Metrics Exposure",
+        "source_scanner": "Nuclei",
+        "check_id": "prometheus-metrics",
+        "original_severity": "Medium",
+        "host": "127.0.0.1",
+        "port": "3000",
+        "protocol": "tcp",
+        "service": "http",
+        "evidence": "Matched endpoint: http://127.0.0.1:3000/metrics",
+        "evidence_status": "Supported",
+    }, extra_context=ps_manual)
+
+    # 1. Accurate localhost-only listener description (without claiming external reachability or resolution) is ACCEPTED
+    valid_payload = {
+        "explanation": (
+            "Confirmed scanner observation: Nuclei matched http://127.0.0.1:3000/metrics. "
+            "Manual verification shows LocalAddress: 127.0.0.1 and State: Listen, which is evidence of localhost-only binding "
+            "for that observed listener at that time. Related robots.txt observation is informational only and does not prove /metrics is vulnerable."
+        ),
+        "impact": (
+            "Unknown or unverified conditions include authentication controls and whether a reverse proxy forwards external traffic; "
+            "without external reachability proof, exposure is bounded to local telemetry unless proxied."
+        ),
+        "reason_for_priority": "Medium priority (Potential Vulnerability): loopback binding observed, human verification required for auth and proxy exposure.",
+        "evidence_sufficient": True,
+        "missing_information": "Reverse-proxy configuration, authentication enforcement on /metrics, and whether sensitive telemetry is returned remain unverified.",
+        "human_review_needed": True,
+        "can_resolve_from_existing_evidence": False,
+        "remediation_ready": True,
+        "decision": "REQUEST_HUMAN_REVIEW",
+        "decision_reason": "Localhost-only listener confirmed at inspection time; verify reverse-proxy forwarding and require authentication on /metrics.",
+        "remediation": (
+            "1. Confirm whether /metrics is required in this environment.\n"
+            "2. Restrict /metrics access at the application or reverse-proxy layer with authentication.\n"
+            "3. Verify firewall and reverse-proxy rules do not forward external requests to 127.0.0.1:3000/metrics.\n"
+            "4. Inspect the /metrics output to confirm no credentials or sensitive business telemetry are exposed."
+        ),
+        "verification_guidance": "Verify reverse-proxy upstream routes and HTTP 401/403 enforcement on /metrics from external test clients.",
+    }
+    ok_report = validate_sections(valid_payload, prom, extra_context=ps_manual)
+    assert ok_report.route_outcome == "valid", f"Unexpected rejection: {ok_report.rejected_sections}"
+
+    # 2. Unsupported external accessibility claim MUST be rejected
+    ext_claim = dict(valid_payload, explanation="Prometheus metrics on 127.0.0.1:3000 is externally accessible and exposed to the internet.")
+    ext_report = validate_sections(ext_claim, prom, extra_context=ps_manual)
+    assert "explanation" in ext_report.rejected_sections
+
+    # 3. Marking finding resolved merely due to localhost binding MUST be rejected
+    resolved_claim = dict(valid_payload, explanation="The vulnerability is resolved because the service is bound to 127.0.0.1 on localhost.")
+    res_report = validate_sections(resolved_claim, prom, extra_context=ps_manual)
+    assert "explanation" in res_report.rejected_sections
+
+    # 4. Treating robots.txt as proof of Prometheus vulnerability MUST be rejected
+    robots_claim = dict(valid_payload, impact="The presence of robots.txt confirms Prometheus metrics is vulnerable and exposed.")
+    rob_report = validate_sections(robots_claim, prom, extra_context=ps_manual)
+    assert "impact" in rob_report.rejected_sections
+
+
+def test_prometheus_reassessment_decision_history_priority_and_hybrid_fallback(monkeypatch):
+    aid = _make_assessment("SNT-A-PROM-REAS1")
+    now = datetime.now(timezone.utc).isoformat()
+    f_prom = {
+        "id": "SNT-PROM-F1",
+        "assessment_id": aid,
+        "title": "Prometheus Metrics Exposure",
+        "description": "Prometheus telemetry endpoint detected.",
+        "source_scanner": "Nuclei",
+        "check_id": "prometheus-metrics",
+        "cve_id": "",
+        "original_severity": "Medium",
+        "sentra_priority": "High",
+        "priority_score": 70,
+        "priority_reason": "Initial priority prior to listener verification.",
+        "host": "127.0.0.1",
+        "port": "3000",
+        "protocol": "tcp",
+        "service": "http",
+        "evidence": "Matched endpoint: http://127.0.0.1:3000/metrics (prometheus-unique-test)",
+        "raw_output": "{}",
+        "remediation": "Restrict /metrics endpoint.",
+        "confidence": 0.9,
+        "evidence_status": "Supported",
+        "review_status": "Open",
+        "created_at": now,
+    }
+    f_robots = {
+        "id": "SNT-ROB-F2",
+        "assessment_id": aid,
+        "title": "Robots.txt Endpoint Detect",
+        "description": "robots.txt file observed.",
+        "source_scanner": "Nuclei",
+        "check_id": "robots-txt",
+        "cve_id": "",
+        "original_severity": "Informational",
+        "sentra_priority": "Informational",
+        "priority_score": 10,
+        "priority_reason": "Informational surface observation.",
+        "host": "127.0.0.1",
+        "port": "3000",
+        "protocol": "tcp",
+        "service": "http",
+        "evidence": "Matched endpoint: http://127.0.0.1:3000/robots.txt",
+        "raw_output": "{}",
+        "remediation": "Informational only.",
+        "confidence": 0.9,
+        "evidence_status": "Supported",
+        "review_status": "Open",
+        "created_at": now,
+    }
+    database.insert_findings([f_prom, f_robots])
+
+    ps_output = "LocalAddress: 127.0.0.1\nLocalPort: 3000\nState: Listen"
+    prompts_local = []
+    prompts_cloud = []
+
+    monkeypatch.setattr(config, "AI_PROVIDER", "hybrid")
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(ai_analyzer, "get_gemini_client", lambda: object())
+
+    # Local Ollama gets full manual PowerShell evidence BEFORE robots.txt, and suppose it falsely marks resolved in explanation
+    def fake_local(prompt):
+        prompts_local.append(prompt)
+        return {
+            "text": json.dumps({
+                "explanation": "This vulnerability is resolved because the listener is on localhost.",
+                "impact": "Potential telemetry leakage if exposed behind a reverse proxy or accessed locally; auth controls remain unverified.",
+                "reason_for_priority": "Medium priority (Potential Vulnerability) pending reverse-proxy and auth verification.",
+                "evidence_sufficient": True,
+                "missing_information": "Reverse-proxy exposure and authentication enforcement on /metrics remain unknown.",
+                "human_review_needed": True,
+                "can_resolve_from_existing_evidence": False,
+                "remediation_ready": True,
+                "decision": "REQUEST_HUMAN_REVIEW",
+                "decision_reason": "Listener verified on 127.0.0.1:3000; verify reverse proxy and authentication.",
+                "remediation": (
+                    "1. Verify reverse-proxy configuration does not forward /metrics externally.\n"
+                    "2. Require authentication for Prometheus telemetry.\n"
+                    "3. Restrict access by network policy.\n"
+                    "4. Confirm sensitive data is excluded from metrics."
+                ),
+                "verification_guidance": "Inspect proxy routes and curl /metrics without credentials.",
+                "confidence": 0.85,
+            }),
+            "model": "qwen3:1.7b",
+            "prompt_tokens": 180,
+            "eval_tokens": 110,
+            "response_time_ms": 240,
+        }
+
+    def fake_cloud(client_obj, prompt):
+        prompts_cloud.append(prompt)
+        return {
+            "text": json.dumps({
+                "explanation": (
+                    "Confirmed scanner observation: Nuclei detected /metrics on 127.0.0.1:3000. "
+                    "Manually verified PowerShell listener output shows LocalAddress: 127.0.0.1, LocalPort: 3000, State: Listen, "
+                    "which is evidence of localhost-only binding for that observed listener at that time. "
+                    "Related robots.txt finding is informational only and does not prove /metrics is vulnerable; external exposure and authentication remain unverified."
+                ),
+            }),
+            "model": "gemini-3.5-flash-lite",
+            "input_tokens": 110,
+            "output_tokens": 55,
+            "response_time_ms": 300,
+        }
+
+    monkeypatch.setattr(ai_analyzer, "generate_local_analysis", fake_local)
+    monkeypatch.setattr(ai_analyzer, "_generate_with_backoff", fake_cloud)
+
+    try:
+        res = client.post(
+            "/api/findings/SNT-PROM-F1/reassess",
+            json={"additional_context": ps_output, "use_existing_evidence": True},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["reassessment_count"] == 1
+        assert body["analysis"]["processing_status"] == "CLOUD_CORRECTED"
+        assert "localhost-only binding" in body["analysis"]["explanation"].lower()
+
+        # Verify manual evidence appeared BEFORE robots.txt in local prompt and robots.txt is tagged as non-proof
+        assert prompts_local[0].index("LocalAddress: 127.0.0.1") < prompts_local[0].index("Robots.txt Endpoint Detect")
+        assert "NOT proof of vulnerability" in prompts_local[0]
+
+        # Verify Decision History preserves full manual PowerShell details, decision, reasoning, and recommendation
+        hist = body["decision_history"]
+        assert len(hist) == 1
+        entry = hist[0]
+        assert "[Manual Verification]" in entry["evidence_reviewed"]
+        assert "LocalAddress: 127.0.0.1" in entry["evidence_reviewed"]
+        assert "LocalPort: 3000" in entry["evidence_reviewed"]
+        assert "State: Listen" in entry["evidence_reviewed"]
+        assert entry["decision"] == "REQUEST_HUMAN_REVIEW"
+        assert "Potential Vulnerability" in entry["decision_reason"]
+        assert "Medium" in entry["decision_reason"]
+        assert "authentication" in entry["additional_info_required"].lower() or "reverse-proxy" in entry["additional_info_required"].lower()
+        assert "authentication" in entry["final_recommendation"].lower()
+
+        # Verify finding priority was reassessed dynamically in DB (from inflated High -> Medium based on actual evidence)
+        updated_finding = client.get("/api/findings/SNT-PROM-F1").json()
+        assert updated_finding["sentra_priority"] == "Medium"
+
+        # 2. Verify OllamaUnavailableError in hybrid mode cleanly falls back to Gemini during reassessment
+        monkeypatch.setattr(
+            ai_analyzer,
+            "generate_local_analysis",
+            lambda _p: (_ for _ in ()).throw(OllamaUnavailableError("down")),
+        )
+        monkeypatch.setattr(
+            ai_analyzer,
+            "_generate_with_backoff",
+            lambda c, p: {
+                "text": json.dumps({
+                    "explanation": (
+                        "Nuclei detected /metrics on 127.0.0.1:3000 and manual output shows LocalAddress: 127.0.0.1, LocalPort: 3000, State: Listen, "
+                        "demonstrating localhost-only binding for that observed listener at that time; external exposure is unproven."
+                    ),
+                    "impact": "Local telemetry exposure unless reverse proxy forwards external traffic.",
+                    "reason_for_priority": "Medium priority (Potential Vulnerability) awaiting proxy and auth verification.",
+                    "evidence_sufficient": True,
+                    "missing_information": "Reverse proxy forwarding and /metrics authentication remain unknown.",
+                    "human_review_needed": True,
+                    "can_resolve_from_existing_evidence": False,
+                    "remediation_ready": True,
+                    "decision": "REQUEST_HUMAN_REVIEW",
+                    "decision_reason": "Verify proxy forwarding and /metrics authentication (Cloud fallback).",
+                    "remediation": "1. Restrict /metrics behind authentication.\n2. Confirm proxy rules do not expose /metrics.",
+                    "verification_guidance": "Test external HTTP access and check proxy configuration.",
+                    "confidence": 0.85,
+                }),
+                "model": "gemini-3.5-flash",
+                "input_tokens": 130,
+                "output_tokens": 70,
+                "response_time_ms": 340,
+            },
+        )
+        res2 = client.post(
+            "/api/findings/SNT-PROM-F1/reassess",
+            json={"additional_context": "Re-checking with updated proxy note", "use_existing_evidence": False},
+        )
+        assert res2.status_code == 200, res2.text
+        assert res2.json()["analysis"]["processing_status"] == "CLOUD_GENERATED"
+        assert res2.json()["reassessment_count"] == 2
+    finally:
+        database.delete_assessment(aid)

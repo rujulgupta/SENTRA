@@ -5,6 +5,7 @@ Provides trusted, evidence-grounded explanations and defensive guidance for
 straightforward observations without consuming local or cloud LLM tokens.
 """
 
+import re
 from typing import Any, Dict, Optional
 from engine.prioritizer import classify_finding, get_deployment_context
 
@@ -122,27 +123,30 @@ def build_deterministic_analysis(finding: Dict[str, Any]) -> Dict[str, Any]:
             "confidence": 0.9,
         }
 
-    # Case 3: Missing HTTP Security Headers
+    # Case 3: Missing HTTP Security Headers (names specific headers observed in evidence)
     if "http-missing-security-headers" in check_id or ("missing" in title.lower() and "header" in title.lower()):
+        matcher_match = re.search(r"(?:Observed matchers|Observed values):\s*([^\n]+)", evidence, re.IGNORECASE)
+        detected_headers = matcher_match.group(1).strip() if matcher_match else ""
+        header_detail = f" Specifically, Nuclei flagged: {detected_headers}." if detected_headers else ""
         return {
             "explanation": (
-                f"{scanner} observed that the web service on {host}{f':{port}' if port else ''} did not return one or more "
-                "recommended HTTP security headers (such as Content-Security-Policy, X-Frame-Options, or Strict-Transport-Security)."
+                f"{scanner} observed that the web service on {host}{f':{port}' if port else ''} omitted one or more "
+                f"defensive HTTP response headers.{header_detail} This is a defensive configuration observation rather than a confirmed exploit."
             ),
             "impact": (
-                "Missing defensive headers do not confirm an active exploit, but weaken browser-side protections against "
-                "clickjacking, MIME sniffing, or cross-site scripting if another weakness exists."
+                "Without defensive headers, browsers have fewer built-in guardrails against clickjacking, MIME-type sniffing, "
+                "or cross-origin data leaks if another application flaw exists."
             ),
             "reason_for_priority": rationale or f"Assigned {priority} as a defensive HTTP hardening gap.",
             "remediation": (
-                "1. Review the web server or application middleware header configuration.\n"
-                "2. Add recommended defensive headers (Content-Security-Policy, X-Content-Type-Options: nosniff, and X-Frame-Options).\n"
-                "3. Enable Strict-Transport-Security (HSTS) once HTTPS is active in production.\n"
-                "4. Verify HTTP response headers after changes to confirm the updated headers are returned."
+                f"1. Review the HTTP response header configuration for your web server or reverse proxy{f' (detected gaps: {detected_headers})' if detected_headers else ''}.\n"
+                "2. Configure Content-Security-Policy, X-Content-Type-Options: nosniff, X-Frame-Options, and Referrer-Policy.\n"
+                "3. Enable Strict-Transport-Security (HSTS) when serving traffic over HTTPS.\n"
+                "4. Test response headers after updating configuration to confirm headers are present without breaking app functionality."
             ),
-            "verification_guidance": "Inspect HTTP response headers after updating the web server or middleware and confirm the expected headers appear.",
+            "verification_guidance": "Inspect live HTTP response headers with curl -I or browser developer tools after updating middleware to confirm the expected headers appear.",
             "evidence_sufficient": True,
-            "missing_information": "",
+            "missing_information": "Whether upstream reverse proxies add headers in production or whether legacy clients require specific header exceptions.",
             "human_review_needed": True,
             "can_resolve_from_existing_evidence": False,
             "remediation_ready": True,
@@ -151,7 +155,70 @@ def build_deterministic_analysis(finding: Dict[str, Any]) -> Dict[str, Any]:
             "confidence": 0.9,
         }
 
-    # Case 4: General Informational Observation (open ports, tech-detect, SSH/HTTP banners)
+    # Case 4A: Technology fingerprinting (Wappalyzer / FingerprintHub / framework detection)
+    if any(k in check_id or k in title.lower() for k in ("tech-detect", "wappalyzer", "fingerprinthub", "owasp-juice-shop")):
+        matcher_match = re.search(r"(?:Observed matchers|Observed values):\s*([^\n]+)", evidence, re.IGNORECASE)
+        tech_detail = f" Identified fingerprint(s): {matcher_match.group(1).strip()}." if matcher_match else ""
+        return {
+            "explanation": (
+                f"{scanner} recorded a technology fingerprint observation ('{title}') on {host}{f':{port}' if port else ''}.{tech_detail} "
+                "Identifying software or framework signatures is an informational surface observation, not a confirmed vulnerability."
+            ),
+            "impact": (
+                "Exposing exact software names or version headers helps attackers quickly look up known flaws if an underlying component is outdated."
+            ),
+            "reason_for_priority": rationale or f"Assigned {priority} ({classification}) as passive technology discovery.",
+            "remediation": (
+                "1. Confirm the detected framework or library versions are intentional and currently supported.\n"
+                "2. Review Server, X-Powered-By, and generator headers and suppress unnecessary version banners where practical.\n"
+                "3. Keep detected frameworks and dependencies updated with vendor security patches.\n"
+                "4. Re-check HTTP response headers after changes to verify unnecessary banner details are removed."
+            ),
+            "verification_guidance": "Inspect HTTP response headers and verify running package versions against vendor advisories.",
+            "evidence_sufficient": True,
+            "missing_information": "Exact dependency patch levels and internal server build state cannot be determined from passive HTTP headers alone.",
+            "human_review_needed": True,
+            "can_resolve_from_existing_evidence": False,
+            "remediation_ready": True,
+            "decision": "REQUEST_HUMAN_REVIEW",
+            "decision_reason": "Passive technology fingerprint is informational; confirm component versions are maintained and minimize banner disclosure.",
+            "confidence": 0.9,
+        }
+
+    # Case 4B: SSH Service Observation (Port 22)
+    if port == "22" or "ssh" in check_id or "ssh" in title.lower():
+        local_note = (
+            " Detection through 127.0.0.1 proves local-machine reachability only; accessibility on LAN or external interfaces is unknown."
+            if context == "local"
+            else " External firewall rules and allowed source IPs determine actual exposure."
+        )
+        return {
+            "explanation": (
+                f"{scanner} observed an open SSH administrative service ('{title}') on {host}:22. "
+                f"An open SSH port is a normal remote-administration observation and not a confirmed vulnerability.{local_note}"
+            ),
+            "impact": (
+                "If reachable from untrusted networks with weak passwords or outdated SSH software, attackers could attempt automated login brute-forcing."
+            ),
+            "reason_for_priority": rationale or f"Assigned {priority} ({classification}) for standard SSH administrative port.",
+            "remediation": (
+                "1. Confirm whether SSH access is required on this host.\n"
+                "2. Restrict SSH port 22 to trusted IP ranges or VPN access via host firewall rules.\n"
+                "3. Disable root login and password authentication in sshd_config in favor of SSH key pairs.\n"
+                "4. Keep OpenSSH updated and verify access controls from an untrusted network after changes."
+            ),
+            "verification_guidance": "Review /etc/ssh/sshd_config (PasswordAuthentication, PermitRootLogin) and firewall rules permitting TCP port 22.",
+            "evidence_sufficient": True,
+            "missing_information": "SSH authentication policy (key-only vs password), allowed source IP rules, and sshd_config settings are not visible to port discovery.",
+            "human_review_needed": True,
+            "can_resolve_from_existing_evidence": False,
+            "remediation_ready": True,
+            "decision": "REQUEST_HUMAN_REVIEW",
+            "decision_reason": "SSH detection requires confirming firewall allowlists and key-based authentication policy.",
+            "confidence": 0.85,
+        }
+
+    # Case 4C: General Informational Observation (open web/service ports)
     local_caveat = (
         " Detecting a service through 127.0.0.1 (localhost) establishes local-machine reachability only; "
         "it does not prove accessibility from other LAN/external devices, absence of external accessibility, or insecure configuration."
@@ -161,32 +228,32 @@ def build_deterministic_analysis(finding: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "explanation": (
             f"{scanner} recorded an informational observation ('{title}') on {host}{f':{port}' if port else ''}. "
-            f"An open listening port or technology banner is not a confirmed vulnerability on its own.{local_caveat}"
+            f"An open listening port or service banner is not a confirmed vulnerability on its own.{local_caveat}"
         ),
         "impact": (
-            "Exposed ports and software banners widen the visible attack surface if the service is unintended or lacks access controls."
+            "Exposed ports and software banners widen the visible attack surface if the service is unintended, exposed beyond authorized networks, or lacks access controls."
         ),
         "reason_for_priority": rationale or f"Assigned {priority} ({classification}) based on direct scanner observation.",
         "remediation": (
-            "1. Confirm whether this detected service or port is required for your environment.\n"
-            "2. Review its listening network configuration (for example, localhost-only vs all interfaces).\n"
+            f"1. Confirm whether this detected service on port {port or 'N/A'} is required for your environment.\n"
+            "2. Review its listening network configuration (for example, localhost-only 127.0.0.1 vs all interfaces 0.0.0.0).\n"
             "3. Restrict access to authorized networks or local loopback using host binding or firewall rules.\n"
             "4. Verify authentication and account permissions if the service accepts logins.\n"
             "5. Review applicable software updates and verify the configuration after changes."
         ),
-        "verification_guidance": "Confirm whether the service should remain reachable and verify bind-address and firewall settings.",
+        "verification_guidance": "Confirm whether the service should remain reachable and verify listening bind-address, authentication, and firewall settings.",
         "evidence_sufficient": True,
         "missing_information": (
             "Whether the service also listens on non-loopback interfaces, firewall rules, and authentication configuration remain unknown."
             if context == "local"
-            else "Authentication configuration and intended network access scope remain unknown."
+            else "Authentication requirements and firewall/access-control configuration remain unknown."
         ),
         "human_review_needed": True,
         "can_resolve_from_existing_evidence": False,
         "remediation_ready": True,
         "decision": "REQUEST_HUMAN_REVIEW",
         "decision_reason": "Observation is supported by scanner output; human confirmation ensures only intended services remain exposed.",
-        "confidence": 0.9,
+        "confidence": float(finding.get("confidence", 0.85) or 0.85),
     }
 
 
