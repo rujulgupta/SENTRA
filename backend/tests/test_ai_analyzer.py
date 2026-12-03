@@ -171,3 +171,84 @@ def test_batch_analysis_and_caching(monkeypatch):
         assert len(api_calls) == 1
     finally:
         database.delete_assessment(aid)
+
+
+def test_insufficient_evidence_guardrail_and_decision_history(monkeypatch):
+    import database
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc).isoformat()
+    aid = "SNT-A-INSUFF1"
+    database.create_assessment({
+        "id": aid,
+        "name": "Insufficient Evidence Test",
+        "target": "http://127.0.0.1:8000",
+        "normalized_host": "127.0.0.1",
+        "normalized_url": "http://127.0.0.1:8000",
+        "target_type": "url",
+        "scan_profile": "web",
+        "status": "completed",
+        "stage_message": "Done",
+        "progress": 100,
+        "created_at": now,
+        "started_at": now,
+    })
+
+    weak_finding = {
+        "id": "SNT-INSUFF-F1",
+        "assessment_id": aid,
+        "title": "Unconfirmed Config Flag",
+        "source_scanner": "Nuclei",
+        "check_id": "custom-check",
+        "cve_id": "",
+        "original_severity": "Medium",
+        "sentra_priority": "Medium",
+        "priority_score": 40,
+        "priority_reason": "Evidence incomplete.",
+        "host": "127.0.0.1",
+        "port": "8000",
+        "evidence": "",
+        "evidence_status": "Incomplete",
+        "created_at": now,
+    }
+    database.insert_findings([weak_finding])
+
+    monkeypatch.setattr(ai_analyzer.config, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(ai_analyzer, "get_gemini_client", lambda: object())
+    monkeypatch.setattr(
+        ai_analyzer,
+        "_generate_with_backoff",
+        lambda client, prompt: (
+            json.dumps({
+                "explanation": "Scanner flagged a potential issue, but evidence payload is empty.",
+                "impact": "Unclear until verified.",
+                "reason_for_priority": "Medium pending verification.",
+                "evidence_sufficient": True,
+                "missing_information": "HTTP response header or config excerpt.",
+                "human_review_needed": True,
+                "can_resolve_from_existing_evidence": False,
+                "remediation_ready": True,
+                "decision": "RECOMMEND_REMEDIATION",
+                "decision_reason": "Attempting remediation despite missing evidence.",
+                "remediation": "Check headers.",
+                "verification_guidance": "Verify manually.",
+                "confidence": 0.6,
+            }),
+            "gemini-3.5-flash-lite",
+        ),
+    )
+
+    try:
+        res = ai_analyzer.analyze_finding_with_ai(weak_finding, force_refresh=True)
+        # Guardrail overrides RECOMMEND_REMEDIATION -> INSUFFICIENT_EVIDENCE when evidence is empty/incomplete
+        assert res["evidence_sufficient"] is False
+        assert res["remediation_ready"] is False
+        assert res["decision"] == "INSUFFICIENT_EVIDENCE"
+        assert "HTTP response header" in res["missing_information"]
+
+        history = database.get_decision_history("SNT-INSUFF-F1")
+        assert len(history) == 1
+        assert history[0]["decision"] == "INSUFFICIENT_EVIDENCE"
+        assert history[0]["additional_info_required"] == "HTTP response header or config excerpt."
+    finally:
+        database.delete_assessment(aid)

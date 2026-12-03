@@ -8,6 +8,19 @@ class AssessmentCreateRequest(BaseModel):
     authorized: bool = Field(..., description="Explicit user confirmation of ownership or testing authorization")
     allow_local: bool = Field(True, description="Allow local lab targets (localhost / 127.0.0.1)")
 
+class AIDecisionHistoryItem(BaseModel):
+    id: str = ""
+    finding_id: str = ""
+    evidence_reviewed: str = ""
+    decision: str = ""
+    decision_reason: str = ""
+    additional_info_required: str = ""
+    final_recommendation: str = ""
+    iteration: int = 1
+    is_reassessment: int = 0
+    model_used: str = ""
+    created_at: str = ""
+
 class AIAnalysisResponse(BaseModel):
     id: str = ""
     finding_id: str = ""
@@ -17,7 +30,13 @@ class AIAnalysisResponse(BaseModel):
     remediation: str = ""
     verification_guidance: str = ""
     confidence: float = 0.8
-    next_action: str = "REVIEW"
+    next_action: str = "REQUEST_HUMAN_REVIEW"
+    decision: str = "REQUEST_HUMAN_REVIEW"
+    evidence_sufficient: bool = True
+    missing_information: str = ""
+    human_review_needed: bool = True
+    can_resolve_from_existing_evidence: bool = False
+    remediation_ready: bool = True
     model_used: str = ""
     created_at: str = ""
 
@@ -55,6 +74,9 @@ class FindingResponse(BaseModel):
     created_at: str
     ai_analysis_status: Optional[str] = "pending"
     ai_analysis: Optional[AIAnalysisResponse] = None
+    decision_history: List[AIDecisionHistoryItem] = Field(default_factory=list)
+    reassessment_count: int = 0
+    max_reassessments: int = 3
 
 class AssessmentResponse(BaseModel):
     id: str
@@ -91,6 +113,10 @@ class ComparisonRequest(BaseModel):
 class ReviewUpdateRequest(BaseModel):
     review_status: str
     notes: Optional[str] = ""
+
+class ReassessFindingRequest(BaseModel):
+    additional_context: str = Field("", max_length=2000, description="Optional user-supplied verification or deployment context")
+    use_existing_evidence: bool = Field(True, description="Whether to retrieve related stored scan evidence for this target")
 
 class ScannerHealth(BaseModel):
     name: str

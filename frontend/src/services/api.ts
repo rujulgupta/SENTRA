@@ -47,6 +47,20 @@ export interface Assessment {
   activity_logs?: ActivityLog[];
 }
 
+export interface AIDecisionHistoryItem {
+  id: string;
+  finding_id: string;
+  evidence_reviewed: string;
+  decision: "RECOMMEND_REMEDIATION" | "REVIEW_EXISTING_EVIDENCE" | "REQUEST_HUMAN_REVIEW" | "INSUFFICIENT_EVIDENCE" | string;
+  decision_reason: string;
+  additional_info_required: string;
+  final_recommendation: string;
+  iteration: number;
+  is_reassessment: number;
+  model_used: string;
+  created_at: string;
+}
+
 export interface AIAnalysis {
   id: string;
   finding_id: string;
@@ -57,6 +71,12 @@ export interface AIAnalysis {
   verification_guidance: string;
   confidence: number;
   next_action: string;
+  decision?: string;
+  evidence_sufficient?: boolean;
+  missing_information?: string;
+  human_review_needed?: boolean;
+  can_resolve_from_existing_evidence?: boolean;
+  remediation_ready?: boolean;
   model_used: string;
   created_at: string;
   trusted_references?: string[];
@@ -98,6 +118,9 @@ export interface Finding {
   detection_timestamp?: string;
   created_at: string;
   ai_analysis?: AIAnalysis | null;
+  decision_history?: AIDecisionHistoryItem[];
+  reassessment_count?: number;
+  max_reassessments?: number;
 }
 
 export interface ComparisonItem {
@@ -258,10 +281,33 @@ export const api = {
   getFinding: (id: string) => request<Finding>(`/findings/${id}`),
 
   analyzeFinding: (id: string, force = false) =>
-    request<{ finding_id: string; status: string; analysis: AIAnalysis }>(
+    request<{
+      finding_id: string;
+      status: string;
+      analysis: AIAnalysis;
+      decision_history?: AIDecisionHistoryItem[];
+      reassessment_count?: number;
+      max_reassessments?: number;
+    }>(
       `/findings/${id}/analyze${force ? "?force=true" : ""}`,
       { method: "POST" }
     ),
+
+  reassessFinding: (id: string, additionalContext: string, useExistingEvidence = true) =>
+    request<{
+      finding_id: string;
+      status: string;
+      analysis: AIAnalysis;
+      decision_history: AIDecisionHistoryItem[];
+      reassessment_count: number;
+      max_reassessments: number;
+    }>(`/findings/${id}/reassess`, {
+      method: "POST",
+      body: JSON.stringify({
+        additional_context: additionalContext,
+        use_existing_evidence: useExistingEvidence,
+      }),
+    }),
 
   retryPendingAI: (assessmentId: string) =>
     request<{

@@ -54,15 +54,21 @@ def get_deployment_context(host: str) -> str:
 def classify_finding(finding: Dict[str, Any]) -> str:
     """
     Distinguish:
-      - 'Verified Vulnerability': confirmed CVE or explicit exploit/disclosure match
-      - 'Potential Vulnerability': security misconfiguration or exposed sensitive service requiring confirmation
-      - 'Informational Observation': open port, service banner, tech fingerprint, or API docs discovery
+      - 'Verified Vulnerability': only when sufficient, direct supporting evidence establishes
+        presence of the vulnerability on the assessed target (a CVE ID alone is NOT enough).
+      - 'Potential Vulnerability': security misconfiguration, CVE without concrete target proof,
+        incomplete evidence, or exposed sensitive service requiring confirmation.
+      - 'Informational Observation': open port, service banner, tech fingerprint, or API docs discovery.
     """
     title = str(finding.get("title", "")).lower()
-    check_id = str(finding.get("check_id", "")).lower()
-    cve_id = str(finding.get("cve_id", "")).strip()
+    check_id = str(finding.get("check_id") or finding.get("scanner_template") or "").lower()
+    cve_id = str(finding.get("cve_id") or finding.get("vulnerability_id") or "").strip()
     orig_sev = str(finding.get("original_severity", "Informational"))
     scanner = str(finding.get("source_scanner", "")).lower()
+    evidence = str(finding.get("evidence") or finding.get("raw_evidence") or "").strip()
+    evidence_low = evidence.lower()
+    evidence_status = str(finding.get("evidence_status", "Supported"))
+    confidence = float(finding.get("confidence", 1.0) or 0.0)
 
     # Informational surface/documentation/tech detections are observations, not vulnerabilities
     info_markers = ("swagger", "openapi", "redoc", "tech-detect", "wappalyzer")
@@ -73,12 +79,35 @@ def classify_finding(finding: Dict[str, Any]) -> str:
     if scanner == "nmap" and orig_sev in ("Informational", "Low") and not cve_id:
         return "Informational Observation"
 
+    # Sufficient supporting evidence requires Supported status, high confidence, and concrete target proof
+    has_sufficient_evidence = (
+        evidence_status == "Supported"
+        and confidence >= 0.75
+        and len(evidence) >= 15
+    )
+
+    # Direct proof markers (extracted values, reproducible probe, or explicit target match beyond a bare banner)
+    has_direct_vuln_proof = any(
+        marker in evidence_low
+        for marker in ("observed values:", "reproducible check:", "matched endpoint:", "extracted-results")
+    )
+    is_passive_banner_only = (
+        scanner == "nmap"
+        and "nmap observed open port" in evidence_low
+        and not has_direct_vuln_proof
+    )
+
     verified_keywords = (
         "rce", "remote code", "sql injection", "sqli", "auth bypass",
         "git configuration", ".git/config", "directory traversal", "ssrf",
     )
-    if cve_id or (orig_sev in ("Critical", "High") and any(k in title for k in verified_keywords)):
-        return "Verified Vulnerability"
+
+    # A CVE identifier alone must NOT classify a finding as Verified without direct supporting proof
+    if has_sufficient_evidence and not is_passive_banner_only:
+        if cve_id and has_direct_vuln_proof and orig_sev in ("Critical", "High", "Medium"):
+            return "Verified Vulnerability"
+        if orig_sev in ("Critical", "High") and has_direct_vuln_proof and any(k in title for k in verified_keywords):
+            return "Verified Vulnerability"
 
     return "Potential Vulnerability"
 
@@ -124,8 +153,9 @@ def prioritize_finding(finding: Dict[str, Any]) -> Dict[str, Any]:
         if context == "local":
             score_mod += 5
             reasons.append(
-                "Service was observed on localhost (loopback) rather than a public address; "
-                "confirm whether it is bound strictly to 127.0.0.1 or all interfaces."
+                "Service was observed via localhost (loopback). Detecting a service through localhost "
+                "does not prove it is inaccessible through other network interfaces (e.g., 0.0.0.0 or LAN IP); "
+                "verify its bind-address and firewall rules."
             )
         elif context == "private":
             score_mod += 10

@@ -278,3 +278,136 @@ def test_partial_assessment_and_retry_pending_ai(monkeypatch):
         assert a_after["ai_analyzed_count"] == 1
     finally:
         database.delete_assessment(aid)
+
+def test_controlled_reassessment_limits_history_and_provider_failure(monkeypatch):
+    import json
+    from datetime import datetime, timezone
+    import database
+    import app as sentra_app
+    from engine import ai_analyzer
+
+    aid = "SNT-A-REASSESS1"
+    now = datetime.now(timezone.utc).isoformat()
+    database.create_assessment({
+        "id": aid,
+        "name": "Controlled Reassessment Test",
+        "target": "http://127.0.0.1:8000",
+        "normalized_host": "127.0.0.1",
+        "normalized_url": "http://127.0.0.1:8000",
+        "target_type": "url",
+        "scan_profile": "comprehensive",
+        "status": "completed",
+        "stage_message": "Done",
+        "progress": 100,
+        "created_at": now,
+        "started_at": now,
+    })
+
+    f1 = {
+        "id": "SNT-REAS-F1",
+        "assessment_id": aid,
+        "title": "Potentially Sensitive Service Exposed (MySQL on Port 3306)",
+        "description": "Local MySQL listening",
+        "source_scanner": "Nmap",
+        "check_id": "nmap:service/mysql",
+        "cve_id": "",
+        "original_severity": "Medium",
+        "sentra_priority": "Medium",
+        "priority_score": 55,
+        "priority_reason": "Observed on localhost",
+        "host": "127.0.0.1",
+        "port": "3306",
+        "protocol": "tcp",
+        "service": "mysql",
+        "evidence": "Nmap observed open port 3306/tcp. Service: mysql unique-reassess-test",
+        "raw_output": "3306/tcp open mysql",
+        "remediation": "Check bind-address",
+        "confidence": 1.0,
+        "evidence_status": "Supported",
+        "review_status": "Open",
+        "created_at": now,
+    }
+    f2 = dict(
+        f1,
+        id="SNT-REAS-F2",
+        title="Open Service Detected on Port 8000 (http)",
+        port="8000",
+        service="http",
+        original_severity="Low",
+        sentra_priority="Low",
+        evidence="Nmap observed open port 8000/tcp. Service: uvicorn",
+    )
+    database.insert_findings([f1, f2])
+
+    monkeypatch.setattr(ai_analyzer.config, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(ai_analyzer, "get_gemini_client", lambda: object())
+
+    prompts_seen = []
+
+    def fake_gen(client_obj, prompt):
+        prompts_seen.append(prompt)
+        step = len(prompts_seen)
+        return json.dumps({
+            "explanation": f"Updated analysis step {step}.",
+            "impact": "Local-only unless bound to 0.0.0.0.",
+            "reason_for_priority": "Medium priority pending bind-address check.",
+            "evidence_sufficient": True,
+            "missing_information": "",
+            "human_review_needed": True,
+            "can_resolve_from_existing_evidence": False,
+            "remediation_ready": True,
+            "decision": "RECOMMEND_REMEDIATION",
+            "decision_reason": f"Reviewed context in iteration {step}.",
+            "remediation": "Set bind-address = 127.0.0.1.",
+            "verification_guidance": "Confirm netstat/ss shows 127.0.0.1:3306.",
+            "confidence": 0.9,
+        }), "gemini-3.5-flash-lite"
+
+    monkeypatch.setattr(ai_analyzer, "_generate_with_backoff", fake_gen)
+
+    try:
+        # 1. Perform up to MAX_REASSESSMENT_ITERATIONS (3) reassessments
+        for i in range(1, ai_analyzer.MAX_REASSESSMENT_ITERATIONS + 1):
+            r = client.post(
+                "/api/findings/SNT-REAS-F1/reassess",
+                json={"additional_context": f"Confirmed config detail #{i}", "use_existing_evidence": True},
+            )
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["reassessment_count"] == i
+            assert body["analysis"]["decision"] == "RECOMMEND_REMEDIATION"
+            assert len(body["decision_history"]) == i
+
+        # Ensure related stored evidence was included in the prompt
+        assert "Open Service Detected on Port 8000" in prompts_seen[0]
+
+        # 2. 4th reassessment must be rejected (maximum iteration limit enforced)
+        r_limit = client.post(
+            "/api/findings/SNT-REAS-F1/reassess",
+            json={"additional_context": "One too many", "use_existing_evidence": False},
+        )
+        assert r_limit.status_code == 400
+        assert "Maximum reassessment limit" in r_limit.json()["detail"]
+
+        # 3. Verify decision history persisted and exposed via GET endpoints
+        detail = client.get("/api/findings/SNT-REAS-F1").json()
+        assert detail["reassessment_count"] == 3
+        assert len(detail["decision_history"]) == 3
+        decisions_res = client.get("/api/findings/SNT-REAS-F1/decisions").json()
+        assert len(decisions_res["decisions"]) == 3
+        assert decisions_res["decisions"][0]["decision"] == "RECOMMEND_REMEDIATION"
+
+        # 4. Verify AI provider failure on reassessment returns 429 cleanly without fabricating history
+        def fail_429(client_obj, prompt):
+            raise ai_analyzer.AIProviderUnavailableError("rate_limited", "Gemini API rate limit reached", retry_after_seconds=25)
+
+        monkeypatch.setattr(ai_analyzer, "_generate_with_backoff", fail_429)
+        r_err = client.post(
+            "/api/findings/SNT-REAS-F2/reassess",
+            json={"additional_context": "User note for F2", "use_existing_evidence": False},
+        )
+        assert r_err.status_code == 429
+        assert r_err.headers.get("Retry-After") == "25"
+        assert client.get("/api/findings/SNT-REAS-F2/decisions").json()["decisions"] == []
+    finally:
+        database.delete_assessment(aid)

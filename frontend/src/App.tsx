@@ -1677,6 +1677,10 @@ function FindingDetails({
   const [loading, setLoading] = useState(true);
   const [rawOpen, setRawOpen] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [additionalContext, setAdditionalContext] = useState("");
+  const [useExistingEvidence, setUseExistingEvidence] = useState(true);
+  const [reassessing, setReassessing] = useState(false);
+  const [reassessError, setReassessError] = useState("");
   const [reviewStatus, setReviewStatus] = useState("Open");
   const [savingReview, setSavingReview] = useState(false);
   const [reviewSaved, setReviewSaved] = useState(false);
@@ -1725,10 +1729,18 @@ function FindingDetails({
       setAnalyzing(true);
       setAiError("");
       const result = await api.analyzeFinding(finding.id, force);
-      // Update the finding in-place with the returned analysis so we don't
-      // need a full reload — but also reload to pick up any other DB changes.
       if (result?.analysis) {
-        setFinding((prev) => prev ? { ...prev, ai_analysis: result.analysis } : prev);
+        setFinding((prev) =>
+          prev
+            ? {
+                ...prev,
+                ai_analysis: result.analysis,
+                decision_history: result.decision_history ?? prev.decision_history,
+                reassessment_count: result.reassessment_count ?? prev.reassessment_count,
+                max_reassessments: result.max_reassessments ?? prev.max_reassessments,
+              }
+            : prev
+        );
       } else {
         await loadFinding();
       }
@@ -1736,6 +1748,31 @@ function FindingDetails({
       setAiError(err instanceof Error ? err.message : "AI analysis is temporarily unavailable due to API usage limits. Your scanner finding remains preserved.");
     } finally {
       setAnalyzing(false);
+    }
+  };
+
+  const handleReassess = async () => {
+    if (!finding || reassessing) return;
+    try {
+      setReassessing(true);
+      setReassessError("");
+      const result = await api.reassessFinding(finding.id, additionalContext, useExistingEvidence);
+      setFinding((prev) =>
+        prev
+          ? {
+              ...prev,
+              ai_analysis: result.analysis,
+              decision_history: result.decision_history,
+              reassessment_count: result.reassessment_count,
+              max_reassessments: result.max_reassessments,
+            }
+          : prev
+      );
+      setAdditionalContext("");
+    } catch (err: unknown) {
+      setReassessError(err instanceof Error ? err.message : "Unable to complete controlled reassessment.");
+    } finally {
+      setReassessing(false);
     }
   };
 
@@ -1765,6 +1802,16 @@ function FindingDetails({
   const confidence = finding.confidence_status || finding.evidence_status || "Supported";
   const rationale = finding.priority_rationale || finding.priority_reason || "";
   const rawEv = finding.raw_evidence || "";
+  const decisionHistory = finding.decision_history || [];
+  const reassessmentCount = finding.reassessment_count ?? 0;
+  const maxReassessments = finding.max_reassessments ?? 3;
+  const decisionLabels: Record<string, string> = {
+    RECOMMEND_REMEDIATION: "Remediation Ready",
+    REVIEW_EXISTING_EVIDENCE: "Review Existing Evidence",
+    REQUEST_HUMAN_REVIEW: "Human Review Needed",
+    INSUFFICIENT_EVIDENCE: "Insufficient Evidence",
+  };
+  const currentDecision = ai?.decision || ai?.next_action || "";
 
   return (
     <>
@@ -1888,6 +1935,23 @@ function FindingDetails({
                       <p>{ai.reason_for_priority}</p>
                     </div>
                   )}
+                  {currentDecision && (
+                    <div>
+                      <strong>AI Assessment Decision</strong>
+                      <p>
+                        <Badge tone={currentDecision === "INSUFFICIENT_EVIDENCE" ? "Incomplete" : currentDecision === "RECOMMEND_REMEDIATION" ? "Supported" : "Medium"}>
+                          {decisionLabels[currentDecision] || currentDecision}
+                        </Badge>
+                        {" "}· Evidence sufficient: <strong>{ai.evidence_sufficient === false ? "No" : "Yes"}</strong>
+                        {ai.human_review_needed !== false ? " · Human review recommended" : ""}
+                      </p>
+                      {ai.missing_information && (
+                        <p style={{ marginTop: "6px", color: "var(--muted)", fontSize: "13px" }}>
+                          <strong>Missing information:</strong> {ai.missing_information}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <div style={{ marginTop: "16px", textAlign: "right" }}>
                   <Button variant="ghost" onClick={() => handleTriggerAI(true)} disabled={analyzing}>
@@ -1943,6 +2007,94 @@ function FindingDetails({
                 Repeat the security scan on the authorized target and confirm the listening port or endpoint is no longer accessible.
               </p>
             )}
+          </section>
+
+          {/* Section 5: Controlled Reassessment & Decision History */}
+          <section className="panel analysis-section">
+            <div className="section-kicker">
+              <span>05</span>
+              <div>
+                <p className="eyebrow">Controlled AI Review ({reassessmentCount} / {maxReassessments} reassessments used)</p>
+                <h2>Reassessment &amp; Decision History</h2>
+              </div>
+            </div>
+
+            <div style={{ marginTop: "12px" }}>
+              <label className="field">
+                Provide additional context or configuration details (optional)
+                <textarea
+                  rows={3}
+                  value={additionalContext}
+                  onChange={(e) => { setAdditionalContext(e.target.value); setReassessError(""); }}
+                  placeholder="e.g. Checked my.cnf and confirmed MySQL bind-address is 127.0.0.1, or confirmed /docs is disabled in production."
+                  disabled={reassessing || reassessmentCount >= maxReassessments}
+                />
+              </label>
+              <label style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px", color: "var(--muted)", marginTop: "8px" }}>
+                <input
+                  type="checkbox"
+                  checked={useExistingEvidence}
+                  onChange={(e) => setUseExistingEvidence(e.target.checked)}
+                  disabled={reassessing || reassessmentCount >= maxReassessments}
+                />
+                Include related observations already saved for this target
+              </label>
+              {reassessError && (
+                <p className="validation-message" style={{ marginTop: "8px" }}><Icon name="alert" size={13}/> {reassessError}</p>
+              )}
+              <div style={{ marginTop: "12px", display: "flex", alignItems: "center", gap: "12px" }}>
+                <Button
+                  variant="secondary"
+                  onClick={handleReassess}
+                  disabled={reassessing || reassessmentCount >= maxReassessments}
+                >
+                  <Icon name="refresh" size={14}/> {reassessing ? "Reassessing…" : reassessmentCount >= maxReassessments ? "Reassessment Limit Reached" : "Reassess with Additional Info"}
+                </Button>
+                <small style={{ color: "var(--muted)" }}>
+                  {Math.max(0, maxReassessments - reassessmentCount)} reassessment(s) remaining
+                </small>
+              </div>
+            </div>
+
+            <div style={{ marginTop: "20px", borderTop: "1px solid var(--border)", paddingTop: "16px" }}>
+              <strong style={{ display: "block", marginBottom: "10px", fontSize: "14px" }}>Decision History</strong>
+              {decisionHistory.length === 0 ? (
+                <p style={{ color: "var(--muted)", fontSize: "13px" }}>
+                  No decision history recorded yet. Run AI analysis to record the first evaluation step.
+                </p>
+              ) : (
+                <div style={{ display: "grid", gap: "10px" }}>
+                  {decisionHistory.map((item) => (
+                    <div
+                      key={item.id}
+                      style={{
+                        padding: "12px",
+                        border: "1px solid var(--border)",
+                        borderRadius: "8px",
+                        fontSize: "13px",
+                        lineHeight: "1.5",
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
+                        <span>
+                          <strong>Step {item.iteration}</strong> ·{" "}
+                          <Badge tone={item.decision === "INSUFFICIENT_EVIDENCE" ? "Incomplete" : item.decision === "RECOMMEND_REMEDIATION" ? "Supported" : "Medium"}>
+                            {decisionLabels[item.decision] || item.decision}
+                          </Badge>
+                        </span>
+                        <small style={{ color: "var(--muted)" }}>{new Date(item.created_at).toLocaleString()}</small>
+                      </div>
+                      <p><strong>Evidence reviewed:</strong> {item.evidence_reviewed}</p>
+                      <p><strong>Reason:</strong> {item.decision_reason}</p>
+                      {item.additional_info_required && (
+                        <p><strong>Additional info needed:</strong> {item.additional_info_required}</p>
+                      )}
+                      <p><strong>Recommendation:</strong> {item.final_recommendation}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </section>
         </div>
 

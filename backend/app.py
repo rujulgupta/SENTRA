@@ -20,6 +20,8 @@ from database import (
     get_finding,
     update_assessment_status,
     update_finding_review,
+    get_decision_history,
+    count_reassessments,
     delete_assessment as db_delete_assessment,
 )
 from models import (
@@ -28,6 +30,7 @@ from models import (
     FindingResponse,
     ComparisonRequest,
     ReviewUpdateRequest,
+    ReassessFindingRequest,
     HealthResponse,
     ScannerHealth,
 )
@@ -38,7 +41,10 @@ from engine.job_runner import start_scan_job, cancel_scan_job
 from engine.ai_analyzer import (
     analyze_finding_with_ai,
     analyze_findings_batch_with_ai,
+    reassess_finding_with_ai,
     AIProviderUnavailableError,
+    ReassessmentLimitError,
+    MAX_REASSESSMENT_ITERATIONS,
 )
 from engine.prioritizer import classify_finding, get_deployment_context, SCORE_METHODOLOGY_SUMMARY
 from engine.report_pdf import generate_assessment_pdf
@@ -95,7 +101,7 @@ def get_health():
 def get_scanner_health():
     return get_health().scanners
 
-def format_finding_dict(f: dict) -> dict:
+def format_finding_dict(f: dict, include_history: bool = False) -> dict:
     if not f:
         return f
     d = dict(f)
@@ -139,6 +145,13 @@ def format_finding_dict(f: dict) -> dict:
         d["ai_analysis"] = None
     if "ai_analysis_status" not in d:
         d["ai_analysis_status"] = "completed" if d["ai_analysis"] else "pending"
+    if include_history and d.get("id"):
+        d["decision_history"] = get_decision_history(d["id"])
+        d["reassessment_count"] = count_reassessments(d["id"])
+    else:
+        d.setdefault("decision_history", [])
+        d.setdefault("reassessment_count", 0)
+    d["max_reassessments"] = MAX_REASSESSMENT_ITERATIONS
 
     return d
 
@@ -302,11 +315,46 @@ def get_findings_registry(
 
 @app.get("/api/findings/{finding_id}", response_model=FindingResponse)
 def get_single_finding(finding_id: str):
-    """Get single finding details including AI explanation."""
+    """Get single finding details including AI explanation and decision history."""
     f = get_finding(finding_id)
     if not f:
         raise HTTPException(status_code=404, detail=f"Finding '{finding_id}' not found.")
-    return format_finding_dict(f)
+    return format_finding_dict(f, include_history=True)
+
+@app.get("/api/findings/{finding_id}/decisions")
+def get_finding_decisions(finding_id: str):
+    """Retrieve chronological AI decision history for a finding."""
+    f = get_finding(finding_id)
+    if not f:
+        raise HTTPException(status_code=404, detail=f"Finding '{finding_id}' not found.")
+    return {
+        "finding_id": finding_id,
+        "reassessment_count": count_reassessments(finding_id),
+        "max_reassessments": MAX_REASSESSMENT_ITERATIONS,
+        "decisions": get_decision_history(finding_id),
+    }
+
+def _serialize_analysis_payload(finding_id: str, analysis: dict) -> dict:
+    decision = analysis.get("decision") or analysis.get("next_action") or "REQUEST_HUMAN_REVIEW"
+    return {
+        "id": analysis.get("id", ""),
+        "finding_id": finding_id,
+        "explanation": analysis.get("explanation", ""),
+        "impact": analysis.get("impact", ""),
+        "reason_for_priority": analysis.get("reason_for_priority", ""),
+        "remediation": analysis.get("remediation", ""),
+        "verification_guidance": analysis.get("verification_guidance", ""),
+        "confidence": float(analysis.get("confidence", 0.8)),
+        "next_action": analysis.get("next_action", decision),
+        "decision": decision,
+        "evidence_sufficient": bool(analysis.get("evidence_sufficient", True)),
+        "missing_information": analysis.get("missing_information", ""),
+        "human_review_needed": bool(analysis.get("human_review_needed", True)),
+        "can_resolve_from_existing_evidence": bool(analysis.get("can_resolve_from_existing_evidence", False)),
+        "remediation_ready": bool(analysis.get("remediation_ready", True)),
+        "model_used": analysis.get("model_used", ""),
+        "created_at": analysis.get("created_at", ""),
+    }
 
 @app.post("/api/findings/{finding_id}/analyze")
 async def trigger_ai_analysis(finding_id: str, force: bool = Query(False)):
@@ -342,19 +390,57 @@ async def trigger_ai_analysis(finding_id: str, force: bool = Query(False)):
     return {
         "finding_id": finding_id,
         "status": "completed",
-        "analysis": {
-            "id": analysis.get("id", ""),
-            "finding_id": finding_id,
-            "explanation": analysis.get("explanation", ""),
-            "impact": analysis.get("impact", ""),
-            "reason_for_priority": analysis.get("reason_for_priority", ""),
-            "remediation": analysis.get("remediation", ""),
-            "verification_guidance": analysis.get("verification_guidance", ""),
-            "confidence": float(analysis.get("confidence", 0.8)),
-            "next_action": analysis.get("next_action", "REVIEW"),
-            "model_used": analysis.get("model_used", ""),
-            "created_at": analysis.get("created_at", ""),
-        }
+        "analysis": _serialize_analysis_payload(finding_id, analysis),
+        "decision_history": get_decision_history(finding_id),
+        "reassessment_count": count_reassessments(finding_id),
+        "max_reassessments": MAX_REASSESSMENT_ITERATIONS,
+    }
+
+@app.post("/api/findings/{finding_id}/reassess")
+async def reassess_finding(finding_id: str, req: ReassessFindingRequest):
+    """
+    Perform a bounded controlled AI reassessment using existing stored evidence
+    and/or user-supplied configuration/verification context.
+    """
+    f = get_finding(finding_id)
+    if not f:
+        raise HTTPException(status_code=404, detail=f"Finding '{finding_id}' not found.")
+
+    if not config.GEMINI_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Gemini AI is not configured. Set GEMINI_API_KEY in backend/.env to enable reassessment."
+        )
+
+    loop = asyncio.get_running_loop()
+    try:
+        analysis = await loop.run_in_executor(
+            None,
+            reassess_finding_with_ai,
+            format_finding_dict(f),
+            req.additional_context,
+            req.use_existing_evidence,
+        )
+    except ReassessmentLimitError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except AIProviderUnavailableError as exc:
+        logger.warning("AI reassessment unavailable for finding %s (%s): %s", finding_id, exc.reason_code, exc)
+        status_code = 429 if exc.reason_code in ("daily_quota_exhausted", "rate_limited") else 503
+        headers = {"Retry-After": str(exc.retry_after_seconds)} if exc.retry_after_seconds else None
+        raise HTTPException(status_code=status_code, detail=str(exc), headers=headers)
+    except Exception as exc:
+        logger.error("AI reassessment failed for finding %s: %s", finding_id, exc)
+        raise HTTPException(status_code=503, detail=f"AI reassessment failed: {exc}")
+
+    return {
+        "finding_id": finding_id,
+        "status": "completed",
+        "analysis": _serialize_analysis_payload(finding_id, analysis),
+        "decision_history": get_decision_history(finding_id),
+        "reassessment_count": count_reassessments(finding_id),
+        "max_reassessments": MAX_REASSESSMENT_ITERATIONS,
     }
 
 @app.post("/api/assessments/{assessment_id}/analyze-pending")

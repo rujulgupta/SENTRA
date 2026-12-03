@@ -11,7 +11,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from google import genai
 from google.genai import types
 import config
-from database import find_cached_ai_analysis, insert_ai_analysis
+from database import (
+    count_reassessments,
+    find_cached_ai_analysis,
+    get_decision_history,
+    get_related_findings_evidence,
+    insert_ai_analysis,
+    insert_ai_decision_history,
+)
 from engine.prioritizer import classify_finding, get_deployment_context
 
 logger = logging.getLogger("sentra.engine.ai_analyzer")
@@ -22,6 +29,14 @@ _exhausted_models_until: Dict[str, float] = {}
 
 MAX_BATCH_FINDINGS = 8
 MAX_RETRY_SLEEP_SECONDS = 15.0
+MAX_REASSESSMENT_ITERATIONS = 3
+
+ALLOWED_DECISIONS = (
+    "RECOMMEND_REMEDIATION",
+    "REVIEW_EXISTING_EVIDENCE",
+    "REQUEST_HUMAN_REVIEW",
+    "INSUFFICIENT_EVIDENCE",
+)
 
 
 class AIProviderUnavailableError(RuntimeError):
@@ -31,6 +46,11 @@ class AIProviderUnavailableError(RuntimeError):
         super().__init__(message)
         self.reason_code = reason_code  # 'not_configured' | 'daily_quota_exhausted' | 'rate_limited' | 'unavailable'
         self.retry_after_seconds = retry_after_seconds
+
+
+class ReassessmentLimitError(ValueError):
+    """Raised when a finding reaches MAX_REASSESSMENT_ITERATIONS."""
+    pass
 
 
 def get_gemini_client():
@@ -68,12 +88,11 @@ def get_candidate_models() -> List[str]:
 
     now = time.monotonic()
     active = [m for m in unique if _exhausted_models_until.get(m, 0.0) <= now]
-    # If all models are in cooldown, allow probing the lite/fallback list cleanly rather than returning empty
     return active or unique
 
 
-def compute_finding_cache_key(finding: Dict[str, Any]) -> str:
-    """Compute a deterministic fingerprint of finding, evidence, priority, and deployment context."""
+def compute_finding_cache_key(finding: Dict[str, Any], extra_context: str = "") -> str:
+    """Compute a deterministic fingerprint of finding, evidence, priority, context, and extra info."""
     host = str(finding.get("host") or finding.get("affected_host") or "")
     context = finding.get("deployment_context") or get_deployment_context(host)
     payload = {
@@ -86,7 +105,9 @@ def compute_finding_cache_key(finding: Dict[str, Any]) -> str:
         "host": host,
         "port": str(finding.get("port") or finding.get("affected_port") or ""),
         "evidence": (finding.get("evidence") or finding.get("raw_evidence") or "")[:1200],
+        "evidence_status": finding.get("evidence_status", "Supported"),
         "deployment_context": context,
+        "extra_context": extra_context.strip()[:1200],
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -134,13 +155,112 @@ def _classify_gemini_error(exc: Exception) -> Tuple[str, Optional[float]]:
     return "unavailable", retry_secs
 
 
-def _reuse_cached_analysis(finding: Dict[str, Any], cache_key: str) -> Optional[Dict[str, Any]]:
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "yes", "1"):
+            return True
+        if v in ("false", "no", "0"):
+            return False
+    return default
+
+
+def _normalize_decision(
+    raw_decision: Any,
+    evidence_sufficient: bool,
+    can_resolve_existing: bool,
+    human_review_needed: bool,
+    remediation_ready: bool,
+) -> str:
+    """Ensure the decision strictly belongs to ALLOWED_DECISIONS and honors sufficiency rules."""
+    cand = str(raw_decision or "").strip().upper().replace(" ", "_")
+    if cand in ALLOWED_DECISIONS:
+        # Guardrail: never recommend remediation if evidence is explicitly marked insufficient
+        if not evidence_sufficient and cand == "RECOMMEND_REMEDIATION":
+            return "REVIEW_EXISTING_EVIDENCE" if can_resolve_existing else "INSUFFICIENT_EVIDENCE"
+        return cand
+
+    if not evidence_sufficient:
+        return "REVIEW_EXISTING_EVIDENCE" if can_resolve_existing else "INSUFFICIENT_EVIDENCE"
+    if human_review_needed and not remediation_ready:
+        return "REQUEST_HUMAN_REVIEW"
+    if remediation_ready:
+        return "RECOMMEND_REMEDIATION"
+    return "REQUEST_HUMAN_REVIEW"
+
+
+def _build_evidence_reviewed_summary(
+    finding: Dict[str, Any],
+    extra_context: str = "",
+) -> str:
+    scanner = finding.get("source_scanner", "Scanner")
+    host = finding.get("host") or finding.get("affected_host") or "target"
+    port = finding.get("port") or finding.get("affected_port") or ""
+    ev = (finding.get("evidence") or finding.get("raw_evidence") or "").strip()
+    ev_snippet = ev[:220] + ("..." if len(ev) > 220 else "")
+    base = f"{scanner} evidence on {host}{f':{port}' if port else ''}: {ev_snippet or 'No raw evidence recorded.'}"
+    if extra_context.strip():
+        extra_snip = extra_context.strip()[:220] + ("..." if len(extra_context.strip()) > 220 else "")
+        return f"{base} | Additional context: {extra_snip}"
+    return base
+
+
+def _record_decision_history(
+    finding: Dict[str, Any],
+    analysis_data: Dict[str, Any],
+    decision_reason: str,
+    extra_context: str = "",
+    is_reassessment: bool = False,
+):
+    finding_id = finding.get("id", "")
+    if not finding_id:
+        return
+    existing = get_decision_history(finding_id)
+    next_iter = len(existing) + 1
+    decision = analysis_data.get("decision", "REQUEST_HUMAN_REVIEW")
+    missing_info = analysis_data.get("missing_information", "")
+    if decision == "INSUFFICIENT_EVIDENCE":
+        final_rec = missing_info or "Provide additional configuration or scan details before applying fixes."
+    elif decision == "REVIEW_EXISTING_EVIDENCE":
+        final_rec = "Review related assessment findings for supporting service/configuration evidence."
+    else:
+        final_rec = analysis_data.get("remediation") or "Review finding and apply recommended hardening."
+
+    insert_ai_decision_history({
+        "id": f"DEC-{uuid.uuid4().hex[:8]}",
+        "finding_id": finding_id,
+        "evidence_reviewed": _build_evidence_reviewed_summary(finding, extra_context=extra_context),
+        "decision": decision,
+        "decision_reason": (decision_reason or analysis_data.get("reason_for_priority") or "Evaluated against scanner evidence.")[:500],
+        "additional_info_required": missing_info[:400],
+        "final_recommendation": str(final_rec)[:600],
+        "iteration": next_iter,
+        "is_reassessment": is_reassessment,
+        "model_used": analysis_data.get("model_used", ""),
+        "created_at": analysis_data.get("created_at") or datetime.now(timezone.utc).isoformat(),
+    })
+
+
+def _reuse_cached_analysis(
+    finding: Dict[str, Any],
+    cache_key: str,
+    extra_context: str = "",
+    is_reassessment: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Return and persist a cached AI analysis for this finding if an identical one already exists."""
     cached = find_cached_ai_analysis(cache_key)
     if not cached:
         return None
 
     finding_id = finding.get("id", "")
+    decision = cached.get("decision") or cached.get("next_action") or "REQUEST_HUMAN_REVIEW"
+    if decision not in ALLOWED_DECISIONS:
+        decision = "REQUEST_HUMAN_REVIEW"
+
     reused = {
         "id": f"AI-{uuid.uuid4().hex[:8]}",
         "finding_id": finding_id,
@@ -150,13 +270,26 @@ def _reuse_cached_analysis(finding: Dict[str, Any], cache_key: str) -> Optional[
         "remediation": cached["remediation"],
         "verification_guidance": cached.get("verification_guidance", ""),
         "confidence": float(cached.get("confidence", 0.85)),
-        "next_action": cached.get("next_action", "REVIEW"),
+        "next_action": decision,
+        "decision": decision,
+        "evidence_sufficient": bool(cached.get("evidence_sufficient", 1)),
+        "missing_information": cached.get("missing_information", ""),
+        "human_review_needed": bool(cached.get("human_review_needed", 1)),
+        "can_resolve_from_existing_evidence": bool(cached.get("can_resolve_from_existing_evidence", 0)),
+        "remediation_ready": bool(cached.get("remediation_ready", 1)),
         "model_used": cached.get("model_used", config.GEMINI_MODEL),
         "evidence_hash": cache_key,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     try:
         insert_ai_analysis(reused)
+        _record_decision_history(
+            finding,
+            reused,
+            decision_reason="Reused verified cached AI evaluation for identical finding and evidence.",
+            extra_context=extra_context,
+            is_reassessment=is_reassessment,
+        )
     except sqlite3.IntegrityError as db_err:
         raise RuntimeError(f"Finding {finding_id} is no longer present in database: {db_err}") from db_err
     logger.info("Reused cached AI analysis for finding %s (model %s)", finding_id, reused["model_used"])
@@ -200,10 +333,9 @@ def _generate_with_backoff(client: genai.Client, prompt: str) -> Tuple[str, str]
                 if kind == "daily_quota_exhausted":
                     last_reason = "daily_quota_exhausted"
                     last_retry_after = int(retry_secs) if retry_secs else None
-                    # Put this model in local cooldown for up to 1 hour (or reported retry window) so we don't keep hitting it
                     cooldown = min(3600.0, retry_secs) if retry_secs else 3600.0
                     _exhausted_models_until[model_name] = time.monotonic() + cooldown
-                    break  # Try next fallback model immediately
+                    break
 
                 if kind == "rate_limited":
                     last_reason = "rate_limited"
@@ -214,9 +346,8 @@ def _generate_with_backoff(client: genai.Client, prompt: str) -> Tuple[str, str]
                             time.sleep(max(1.0, delay))
                             continue
                     last_retry_after = int(retry_secs) if retry_secs else 30
-                    break  # Try next fallback model
+                    break
 
-                # Transient unavailability (503/504) vs 404
                 last_reason = "unavailable"
                 if getattr(e, "code", None) == 404 or "not_found" in str(e).lower():
                     break
@@ -248,7 +379,7 @@ def _build_finding_context_block(finding: Dict[str, Any]) -> Dict[str, str]:
     classification = finding.get("classification") or classify_finding(finding)
     deployment_context = finding.get("deployment_context") or get_deployment_context(host)
     context_label = {
-        "local": "Local loopback environment (localhost / 127.0.0.1 — not automatically exposed to the public internet)",
+        "local": "Local loopback environment (localhost / 127.0.0.1 — note: reaching a service via localhost does not prove it is inaccessible on other network interfaces)",
         "private": "Private internal network address (RFC 1918 — internal reachability depends on network segmentation)",
         "external": "Public or external network target",
     }.get(deployment_context, "Authorized test target")
@@ -264,12 +395,50 @@ def _persist_parsed_analysis(
     parsed: Dict[str, Any],
     model_name: str,
     cache_key: str,
+    extra_context: str = "",
+    is_reassessment: bool = False,
 ) -> Dict[str, Any]:
     finding_id = finding.get("id", "")
     title = finding.get("title", "")
     scanner = finding.get("source_scanner", "")
     priority = finding.get("sentra_priority", "Informational")
     rationale = finding.get("priority_reason", "")
+    evidence = (finding.get("evidence") or finding.get("raw_evidence") or "").strip()
+    evidence_status = str(finding.get("evidence_status", "Supported"))
+
+    # Deterministic evidence-sufficiency check so insufficient evidence is never misrepresented
+    has_raw_evidence = len(evidence) >= 10 and evidence_status == "Supported"
+    has_extra_context = bool(extra_context.strip())
+
+    evidence_sufficient = _coerce_bool(parsed.get("evidence_sufficient"), default=has_raw_evidence or has_extra_context)
+    if not has_raw_evidence and not has_extra_context:
+        evidence_sufficient = False
+
+    can_resolve_existing = _coerce_bool(parsed.get("can_resolve_from_existing_evidence"), default=False)
+    human_review_needed = _coerce_bool(parsed.get("human_review_needed"), default=True)
+    remediation_ready = _coerce_bool(parsed.get("remediation_ready"), default=evidence_sufficient)
+    if not evidence_sufficient:
+        remediation_ready = False
+
+    decision = _normalize_decision(
+        parsed.get("decision") or parsed.get("next_action"),
+        evidence_sufficient=evidence_sufficient,
+        can_resolve_existing=can_resolve_existing,
+        human_review_needed=human_review_needed,
+        remediation_ready=remediation_ready,
+    )
+
+    missing_information = _coerce_text(parsed.get("missing_information"))
+    if not evidence_sufficient and not missing_information:
+        missing_information = "Direct scanner evidence is incomplete or missing; provide configuration details or verify manually."
+
+    decision_reason = _coerce_text(parsed.get("decision_reason")) or _coerce_text(parsed.get("reason_for_priority"))
+    remediation_text = _coerce_text(parsed.get("remediation"))
+    if not remediation_text:
+        if decision == "INSUFFICIENT_EVIDENCE":
+            remediation_text = "Gather the missing configuration or verification details above before applying changes."
+        else:
+            remediation_text = finding.get("remediation") or "Review service configuration and apply appropriate hardening."
 
     analysis_data = {
         "id": f"AI-{uuid.uuid4().hex[:8]}",
@@ -277,29 +446,81 @@ def _persist_parsed_analysis(
         "explanation": _coerce_text(parsed.get("explanation")) or f"{title} was identified by {scanner}. Review the configuration.",
         "impact": _coerce_text(parsed.get("impact")) or "Potential exposure depending on access controls and deployment scope.",
         "reason_for_priority": _coerce_text(parsed.get("reason_for_priority")) or rationale or f"Evaluated as {priority} priority.",
-        "remediation": _coerce_text(parsed.get("remediation")) or finding.get("remediation") or "Apply appropriate configuration hardening or package updates.",
+        "remediation": remediation_text,
         "verification_guidance": _coerce_text(parsed.get("verification_guidance")) or "Confirm manually and re-run the authorized check after applying changes.",
-        "confidence": _coerce_confidence(parsed.get("confidence", 0.85)),
-        "next_action": _coerce_text(parsed.get("next_action")) or "HUMAN_VERIFICATION_REQUIRED",
+        "confidence": _coerce_confidence(parsed.get("confidence", 0.85 if evidence_sufficient else 0.45)),
+        "next_action": decision,
+        "decision": decision,
+        "evidence_sufficient": evidence_sufficient,
+        "missing_information": missing_information,
+        "human_review_needed": human_review_needed,
+        "can_resolve_from_existing_evidence": can_resolve_existing,
+        "remediation_ready": remediation_ready,
         "model_used": model_name,
         "evidence_hash": cache_key,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     try:
         insert_ai_analysis(analysis_data)
+        _record_decision_history(
+            finding,
+            analysis_data,
+            decision_reason=decision_reason,
+            extra_context=extra_context,
+            is_reassessment=is_reassessment,
+        )
     except sqlite3.IntegrityError as db_err:
         raise RuntimeError(f"Finding {finding_id} is no longer present in database: {db_err}") from db_err
     return analysis_data
 
 
-def analyze_finding_with_ai(finding: Dict[str, Any], force_refresh: bool = False) -> Dict[str, Any]:
+def format_related_evidence_context(finding: Dict[str, Any]) -> str:
+    """Retrieve related stored assessment evidence for the same assessment/host without scanning."""
+    finding_id = finding.get("id", "")
+    assessment_id = finding.get("assessment_id", "")
+    host = finding.get("host") or finding.get("affected_host") or ""
+    if not assessment_id and not host:
+        return ""
+    related = get_related_findings_evidence(assessment_id, host, finding_id, limit=4)
+    if not related:
+        return ""
+    lines = []
+    for r in related:
+        ev = (r.get("evidence") or r.get("raw_output") or "").replace("\n", " ")[:180]
+        lines.append(
+            f"- [{r.get('source_scanner')}] {r.get('title')} (port {r.get('port') or 'N/A'}, severity {r.get('original_severity')}): {ev}"
+        )
+    return "Related stored scan observations on same assessment/host:\n" + "\n".join(lines)
+
+
+def _decision_prompt_rules(ctx: Dict[str, str], priority: str) -> str:
+    return f"""CRITICAL INSTRUCTIONS:
+1. Write in clear, plain English suitable for someone without cybersecurity training.
+2. Ground every statement strictly in the provided scanner evidence, deployment context, and any additional user/stored context. Do NOT invent vulnerabilities, CVEs, exploitability, or successful validation results.
+3. Do NOT describe open listening ports, technology fingerprints, or exposed API documentation (/docs, /openapi.json, /redoc, Swagger UI) as confirmed vulnerabilities unless explicit supporting vulnerability proof is present.
+4. For localhost / 127.0.0.1 targets, remember: detecting a service via localhost does NOT prove it is inaccessible on other network interfaces (e.g. 0.0.0.0 or LAN IP). Recommend verifying bind-address and firewall settings.
+5. Evaluate evidence sufficiency and choose EXACTLY ONE decision from:
+   - "RECOMMEND_REMEDIATION": Evidence is sufficient to give safe defensive remediation steps.
+   - "REVIEW_EXISTING_EVIDENCE": Uncertainty might be resolved by checking related existing scan observations on this target.
+   - "REQUEST_HUMAN_REVIEW": Evidence is valid, and a human reviewer must verify configuration/business intent before closing or acting.
+   - "INSUFFICIENT_EVIDENCE": Available evidence is missing or incomplete; clearly state what information is missing instead of guessing.
+6. Do NOT suggest offensive exploitation payloads, attack tools, or arbitrary shell exploit commands.
+7. Return ONLY a valid JSON object matching the schema. Priority={priority}, Classification={ctx["classification"]}."""
+
+
+def analyze_finding_with_ai(
+    finding: Dict[str, Any],
+    force_refresh: bool = False,
+    extra_context: str = "",
+    is_reassessment: bool = False,
+) -> Dict[str, Any]:
     """
-    Generate plain-language explanation, impact assessment, ordered remediation,
-    and verification steps for one finding using Google Gemini AI (or reuse cached analysis).
+    Generate plain-language explanation, evidence-sufficiency evaluation, decision,
+    impact assessment, ordered remediation, and verification steps for one finding.
     """
-    cache_key = compute_finding_cache_key(finding)
+    cache_key = compute_finding_cache_key(finding, extra_context=extra_context)
     if not force_refresh:
-        cached = _reuse_cached_analysis(finding, cache_key)
+        cached = _reuse_cached_analysis(finding, cache_key, extra_context=extra_context, is_reassessment=is_reassessment)
         if cached:
             return cached
 
@@ -323,17 +544,11 @@ def analyze_finding_with_ai(finding: Dict[str, Any], force_refresh: bool = False
     cve_id = finding.get("cve_id") or finding.get("vulnerability_id") or ""
     ctx = _build_finding_context_block(finding)
 
-    prompt = f"""You are SENTRA AI, a defensive cybersecurity assistant helping non-expert developers and small teams understand scan results.
-Analyze this finding from an authorized assessment.
+    extra_block = f"\n## ADDITIONAL CONTEXT / STORED EVIDENCE:\n{extra_context.strip()[:1200]}\n" if extra_context.strip() else ""
 
-CRITICAL INSTRUCTIONS:
-1. Write in clear, plain English suitable for someone without cybersecurity training.
-2. Ground every statement strictly in the provided scanner evidence and deployment context. Do NOT invent vulnerabilities, CVEs, exploitability, or successful validation results.
-3. Do NOT describe open listening ports, technology fingerprints, or exposed API documentation (/docs, /openapi.json, /redoc, Swagger UI) as confirmed vulnerabilities unless explicit vulnerability or CVE evidence is present in the scanner output.
-4. Tailor remediation to the deployment context ({ctx["deployment_context"]}): for localhost/127.0.0.1 targets, distinguish local development behavior from what must be hardened before production deployment (e.g., binding to 127.0.0.1, authentication, TLS).
-5. Explain: (a) what was detected and what evidence supports it, (b) why it matters (security impact), (c) how urgently it should be investigated based on SENTRA Priority ({priority}) and Classification ({ctx["classification"]}), (d) safe, step-by-step defensive fixes, and (e) whether additional human verification is required and how to safely verify the fix.
-6. Do NOT suggest offensive exploitation payloads, attack tools, or arbitrary shell exploit commands.
-7. Return ONLY a valid JSON object matching the requested schema.
+    prompt = f"""You are SENTRA AI, a defensive cybersecurity assistant helping non-expert developers and small teams review scan findings.
+
+{_decision_prompt_rules(ctx, priority)}
 
 ## FINDING EVIDENCE:
 - Title: {title}
@@ -346,27 +561,97 @@ CRITICAL INSTRUCTIONS:
 - Port: {port or 'Standard Web'}
 - Original Severity: {severity}
 - SENTRA Priority: {priority}
+- Evidence Status: {finding.get("evidence_status", "Supported")}
 - Priority Reason: {rationale}
 - Raw Evidence:
-{evidence[:1200]}
-
+{evidence[:1200] or 'None recorded.'}
+{extra_block}
 ## REQUIRED JSON SCHEMA:
 {{
-  "explanation": "Plain-English explanation of what was detected and what specific scanner evidence supports it.",
-  "impact": "Why this matters: realistic potential security impact if left exposed or unmitigated.",
+  "explanation": "Plain-English explanation of what was detected and what evidence supports it.",
+  "impact": "Why this matters: realistic potential security impact if exposed or unmitigated.",
   "reason_for_priority": "How urgently this should be investigated and why it received SENTRA Priority {priority}.",
-  "remediation": "Safe, concrete step-by-step defensive instructions for fixing or hardening the configuration.",
-  "verification_guidance": "Whether additional human verification is required and safe steps to confirm the fix after applying changes.",
-  "confidence": 0.85,
-  "next_action": "HUMAN_VERIFICATION_REQUIRED"
+  "evidence_sufficient": true,
+  "missing_information": "What specific information is missing (empty string if evidence is sufficient).",
+  "human_review_needed": true,
+  "can_resolve_from_existing_evidence": false,
+  "remediation_ready": true,
+  "decision": "RECOMMEND_REMEDIATION",
+  "decision_reason": "Concise 1-2 sentence explanation of why this decision was chosen based on the evidence.",
+  "remediation": "Safe, step-by-step defensive instructions (or what info to gather first if INSUFFICIENT_EVIDENCE).",
+  "verification_guidance": "Whether additional human verification is required and safe steps to confirm.",
+  "confidence": 0.85
 }}
 """
 
     raw_text, model_name = _generate_with_backoff(client, prompt)
     parsed = _clean_and_parse_json(raw_text)
-    saved = _persist_parsed_analysis(finding, parsed, model_name, cache_key)
-    logger.info("AI analysis completed successfully for finding %s using %s", finding_id, model_name)
+    saved = _persist_parsed_analysis(
+        finding,
+        parsed,
+        model_name,
+        cache_key,
+        extra_context=extra_context,
+        is_reassessment=is_reassessment,
+    )
+    logger.info("AI analysis completed for finding %s (%s, decision=%s)", finding_id, model_name, saved["decision"])
+
+    # Controlled automatic 1-step lookup if AI explicitly requested REVIEW_EXISTING_EVIDENCE on initial pass
+    if (
+        not is_reassessment
+        and saved["decision"] == "REVIEW_EXISTING_EVIDENCE"
+        and count_reassessments(finding_id) < MAX_REASSESSMENT_ITERATIONS
+    ):
+        related_ctx = format_related_evidence_context(finding)
+        if related_ctx:
+            try:
+                return reassess_finding_with_ai(
+                    finding,
+                    additional_context="",
+                    use_existing_evidence=True,
+                    _prebuilt_related=related_ctx,
+                )
+            except Exception as exc:
+                logger.warning("Automatic existing-evidence reassessment skipped for %s: %s", finding_id, exc)
+
     return saved
+
+
+def reassess_finding_with_ai(
+    finding: Dict[str, Any],
+    additional_context: str = "",
+    use_existing_evidence: bool = True,
+    _prebuilt_related: str = "",
+) -> Dict[str, Any]:
+    """
+    Perform a controlled, bounded reassessment using existing stored assessment evidence
+    and/or user-supplied configuration/verification context.
+    """
+    finding_id = finding.get("id", "")
+    current_reassessments = count_reassessments(finding_id)
+    if current_reassessments >= MAX_REASSESSMENT_ITERATIONS:
+        raise ReassessmentLimitError(
+            f"Maximum reassessment limit ({MAX_REASSESSMENT_ITERATIONS}) reached for finding {finding_id}."
+        )
+
+    parts: List[str] = []
+    if use_existing_evidence:
+        rel = _prebuilt_related or format_related_evidence_context(finding)
+        if rel:
+            parts.append(rel)
+    if additional_context and additional_context.strip():
+        parts.append(f"User-provided verification/configuration context:\n{additional_context.strip()}")
+
+    combined_context = "\n\n".join(parts).strip()
+    if not combined_context:
+        raise ValueError("Please provide additional context or ensure related scan evidence exists before reassessing.")
+
+    return analyze_finding_with_ai(
+        finding,
+        force_refresh=False,
+        extra_context=combined_context,
+        is_reassessment=True,
+    )
 
 
 def analyze_findings_batch_with_ai(
@@ -377,7 +662,7 @@ def analyze_findings_batch_with_ai(
     Analyze multiple findings in a minimal number of Gemini requests by:
       1) Reusing cached AI analyses for identical findings/evidence/context.
       2) Batching remaining findings into a single structured JSON request (up to MAX_BATCH_FINDINGS per call)
-         while preserving individual finding explanations.
+         while preserving individual finding explanations and decision history.
     """
     results: Dict[str, Dict[str, Any]] = {}
     uncached: List[Tuple[Dict[str, Any], str]] = []
@@ -424,21 +709,22 @@ def analyze_findings_batch_with_ai(
                 "port": str(f.get("port") or f.get("affected_port") or "Standard Web"),
                 "original_severity": f.get("original_severity", "Informational"),
                 "sentra_priority": f.get("sentra_priority", "Informational"),
+                "evidence_status": f.get("evidence_status", "Supported"),
                 "priority_reason": f.get("priority_reason", ""),
                 "evidence": (f.get("evidence") or f.get("raw_evidence") or "")[:700],
             })
 
-        batch_prompt = f"""You are SENTRA AI, a defensive cybersecurity assistant helping non-expert developers and small teams understand scan results.
-Analyze EACH finding in the JSON input list below and produce an individual plain-English analysis keyed by its exact "finding_id".
+        batch_prompt = f"""You are SENTRA AI, a defensive cybersecurity assistant helping non-expert developers and small teams review scan findings.
+Analyze EACH finding in the JSON input list below and produce an individual structured evaluation keyed by its exact "finding_id".
 
 CRITICAL INSTRUCTIONS:
 1. Write in clear, plain English suitable for someone without cybersecurity training.
-2. Ground every finding's analysis strictly in its own provided scanner evidence and deployment context. Do NOT invent vulnerabilities, CVEs, exploitability, or successful validation results.
-3. Do NOT describe open listening ports, technology fingerprints, or exposed API documentation (/docs, /openapi.json, /redoc, Swagger UI) as confirmed vulnerabilities unless explicit vulnerability or CVE evidence is present.
-4. For localhost / 127.0.0.1 findings, distinguish local development behavior from what should be hardened before production deployment.
-5. For EACH finding explain: (a) what was detected and supporting evidence, (b) why it matters, (c) urgency based on SENTRA Priority and Classification, (d) safe step-by-step defensive fixes, and (e) whether human verification is required and how to verify safely.
+2. Ground every finding's evaluation strictly in its own provided scanner evidence and deployment context. Do NOT invent vulnerabilities, CVEs, exploitability, or successful validation results.
+3. Do NOT describe open listening ports, technology fingerprints, or exposed API documentation (/docs, /openapi.json, /redoc, Swagger UI) as confirmed vulnerabilities unless explicit supporting vulnerability proof is present.
+4. For localhost / 127.0.0.1 findings, remember: detecting a service via localhost does NOT prove it is inaccessible on other network interfaces (e.g., 0.0.0.0 or LAN IP).
+5. For EACH finding, set "decision" to EXACTLY ONE of: "RECOMMEND_REMEDIATION", "REVIEW_EXISTING_EVIDENCE", "REQUEST_HUMAN_REVIEW", "INSUFFICIENT_EVIDENCE".
 6. Do NOT suggest offensive exploitation payloads or attack commands.
-7. Return ONLY a valid JSON object mapping each "finding_id" to an object with keys: "explanation", "impact", "reason_for_priority", "remediation", "verification_guidance", "confidence", "next_action".
+7. Return ONLY a valid JSON object mapping each "finding_id" to an object with keys: "explanation", "impact", "reason_for_priority", "evidence_sufficient", "missing_information", "human_review_needed", "can_resolve_from_existing_evidence", "remediation_ready", "decision", "decision_reason", "remediation", "verification_guidance", "confidence".
 
 ## FINDINGS INPUT:
 {json.dumps(items_payload, indent=2)}
@@ -447,7 +733,6 @@ CRITICAL INSTRUCTIONS:
         raw_text, model_name = _generate_with_backoff(client, batch_prompt)
         parsed_map = _clean_and_parse_json(raw_text)
 
-        # Support either {finding_id: {...}} or {"analyses": [{finding_id: ..., ...}]}
         if isinstance(parsed_map.get("analyses"), list):
             reindexed = {}
             for entry in parsed_map["analyses"]:

@@ -88,9 +88,30 @@ def init_db():
             remediation TEXT NOT NULL,
             verification_guidance TEXT DEFAULT '',
             confidence REAL DEFAULT 0.5,
-            next_action TEXT DEFAULT 'REVIEW',
+            next_action TEXT DEFAULT 'REQUEST_HUMAN_REVIEW',
+            decision TEXT DEFAULT 'REQUEST_HUMAN_REVIEW',
+            evidence_sufficient INTEGER DEFAULT 1,
+            missing_information TEXT DEFAULT '',
+            human_review_needed INTEGER DEFAULT 1,
+            can_resolve_from_existing_evidence INTEGER DEFAULT 0,
+            remediation_ready INTEGER DEFAULT 1,
             model_used TEXT DEFAULT '',
             evidence_hash TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(finding_id) REFERENCES findings(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS ai_decision_history (
+            id TEXT PRIMARY KEY,
+            finding_id TEXT NOT NULL,
+            evidence_reviewed TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            decision_reason TEXT NOT NULL,
+            additional_info_required TEXT DEFAULT '',
+            final_recommendation TEXT NOT NULL,
+            iteration INTEGER DEFAULT 1,
+            is_reassessment INTEGER DEFAULT 0,
+            model_used TEXT DEFAULT '',
             created_at TEXT NOT NULL,
             FOREIGN KEY(finding_id) REFERENCES findings(id) ON DELETE CASCADE
         );
@@ -99,14 +120,25 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_findings_severity ON findings(original_severity);
         CREATE INDEX IF NOT EXISTS idx_findings_priority ON findings(sentra_priority);
         CREATE INDEX IF NOT EXISTS idx_ai_finding ON ai_analyses(finding_id);
+        CREATE INDEX IF NOT EXISTS idx_decision_finding ON ai_decision_history(finding_id);
         """)
         # Safe schema migrations for existing SQLite databases
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(assessments)").fetchall()}
         if "activity_logs" not in cols:
             conn.execute("ALTER TABLE assessments ADD COLUMN activity_logs TEXT DEFAULT '[]'")
         ai_cols = {row["name"] for row in conn.execute("PRAGMA table_info(ai_analyses)").fetchall()}
-        if "evidence_hash" not in ai_cols:
-            conn.execute("ALTER TABLE ai_analyses ADD COLUMN evidence_hash TEXT DEFAULT ''")
+        migrations = [
+            ("evidence_hash", "TEXT DEFAULT ''"),
+            ("decision", "TEXT DEFAULT 'REQUEST_HUMAN_REVIEW'"),
+            ("evidence_sufficient", "INTEGER DEFAULT 1"),
+            ("missing_information", "TEXT DEFAULT ''"),
+            ("human_review_needed", "INTEGER DEFAULT 1"),
+            ("can_resolve_from_existing_evidence", "INTEGER DEFAULT 0"),
+            ("remediation_ready", "INTEGER DEFAULT 1"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in ai_cols:
+                conn.execute(f"ALTER TABLE ai_analyses ADD COLUMN {col_name} {col_def}")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_evidence_hash ON ai_analyses(evidence_hash)")
 
 # Helper queries
@@ -251,12 +283,19 @@ def _nest_ai_analysis(row: dict) -> dict:
     ai_remediation = d.pop("ai_remediation", None)
     verification_guidance = d.pop("verification_guidance", None)
     next_action = d.pop("next_action", None)
+    decision = d.pop("ai_decision", None)
+    evidence_sufficient = d.pop("ai_evidence_sufficient", None)
+    missing_information = d.pop("ai_missing_information", None)
+    human_review_needed = d.pop("ai_human_review_needed", None)
+    can_resolve = d.pop("ai_can_resolve", None)
+    remediation_ready = d.pop("ai_remediation_ready", None)
     ai_confidence = d.pop("ai_confidence", None)
     model_used = d.pop("model_used", None)
     ai_id = d.pop("ai_id", None)
     ai_created_at = d.pop("ai_created_at", None)
 
     if explanation is not None:
+        resolved_decision = decision or next_action or "REQUEST_HUMAN_REVIEW"
         d["ai_analysis"] = {
             "id": ai_id or "",
             "finding_id": d["id"],
@@ -266,7 +305,13 @@ def _nest_ai_analysis(row: dict) -> dict:
             "remediation": ai_remediation or "",
             "verification_guidance": verification_guidance or "",
             "confidence": ai_confidence if ai_confidence is not None else 0.8,
-            "next_action": next_action or "REVIEW",
+            "next_action": next_action or resolved_decision,
+            "decision": resolved_decision,
+            "evidence_sufficient": bool(evidence_sufficient) if evidence_sufficient is not None else True,
+            "missing_information": missing_information or "",
+            "human_review_needed": bool(human_review_needed) if human_review_needed is not None else True,
+            "can_resolve_from_existing_evidence": bool(can_resolve) if can_resolve is not None else False,
+            "remediation_ready": bool(remediation_ready) if remediation_ready is not None else True,
             "model_used": model_used or "",
             "created_at": ai_created_at or "",
         }
@@ -276,16 +321,26 @@ def _nest_ai_analysis(row: dict) -> dict:
         d["ai_analysis_status"] = "pending"
     return d
 
+def _ai_select_cols() -> str:
+    return """
+        a.id as ai_id, a.explanation, a.impact,
+        a.reason_for_priority as ai_reason_for_priority,
+        a.remediation as ai_remediation,
+        a.verification_guidance, a.next_action,
+        a.decision as ai_decision,
+        a.evidence_sufficient as ai_evidence_sufficient,
+        a.missing_information as ai_missing_information,
+        a.human_review_needed as ai_human_review_needed,
+        a.can_resolve_from_existing_evidence as ai_can_resolve,
+        a.remediation_ready as ai_remediation_ready,
+        a.confidence as ai_confidence,
+        a.model_used, a.created_at as ai_created_at
+    """
+
 def get_findings_for_assessment(assessment_id: str) -> List[Dict[str, Any]]:
     with db_session() as conn:
-        rows = conn.execute("""
-            SELECT f.*,
-                   a.id as ai_id, a.explanation, a.impact,
-                   a.reason_for_priority as ai_reason_for_priority,
-                   a.remediation as ai_remediation,
-                   a.verification_guidance, a.next_action,
-                   a.confidence as ai_confidence,
-                   a.model_used, a.created_at as ai_created_at
+        rows = conn.execute(f"""
+            SELECT f.*, {_ai_select_cols()}
             FROM findings f
             LEFT JOIN ai_analyses a ON a.finding_id = f.id
             WHERE f.assessment_id = ?
@@ -295,14 +350,8 @@ def get_findings_for_assessment(assessment_id: str) -> List[Dict[str, Any]]:
 
 def get_all_findings() -> List[Dict[str, Any]]:
     with db_session() as conn:
-        rows = conn.execute("""
-            SELECT f.*,
-                   a.id as ai_id, a.explanation, a.impact,
-                   a.reason_for_priority as ai_reason_for_priority,
-                   a.remediation as ai_remediation,
-                   a.verification_guidance, a.next_action,
-                   a.confidence as ai_confidence,
-                   a.model_used, a.created_at as ai_created_at
+        rows = conn.execute(f"""
+            SELECT f.*, {_ai_select_cols()}
             FROM findings f
             LEFT JOIN ai_analyses a ON a.finding_id = f.id
             ORDER BY f.priority_score DESC, f.created_at DESC
@@ -311,14 +360,8 @@ def get_all_findings() -> List[Dict[str, Any]]:
 
 def get_finding(finding_id: str) -> Optional[Dict[str, Any]]:
     with db_session() as conn:
-        row = conn.execute("""
-            SELECT f.*,
-                   a.id as ai_id, a.explanation, a.impact,
-                   a.reason_for_priority as ai_reason_for_priority,
-                   a.remediation as ai_remediation,
-                   a.verification_guidance, a.next_action,
-                   a.confidence as ai_confidence,
-                   a.model_used, a.created_at as ai_created_at
+        row = conn.execute(f"""
+            SELECT f.*, {_ai_select_cols()}
             FROM findings f
             LEFT JOIN ai_analyses a ON a.finding_id = f.id
             WHERE f.id = ?
@@ -344,20 +387,78 @@ def find_cached_ai_analysis(evidence_hash: str) -> Optional[Dict[str, Any]]:
         return dict(row) if row else None
 
 def insert_ai_analysis(data: Dict[str, Any]):
+    decision = data.get("decision") or data.get("next_action") or "REQUEST_HUMAN_REVIEW"
     with db_session() as conn:
         conn.execute("""
             INSERT OR REPLACE INTO ai_analyses (
                 id, finding_id, explanation, impact, reason_for_priority,
                 remediation, verification_guidance, confidence, next_action,
-                model_used, evidence_hash, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                decision, evidence_sufficient, missing_information,
+                human_review_needed, can_resolve_from_existing_evidence,
+                remediation_ready, model_used, evidence_hash, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             data["id"], data["finding_id"], data["explanation"], data["impact"],
             data.get("reason_for_priority", ""), data["remediation"],
             data.get("verification_guidance", ""), data.get("confidence", 0.5),
-            data.get("next_action", "REVIEW"), data.get("model_used", config.GEMINI_MODEL),
+            data.get("next_action", decision), decision,
+            1 if data.get("evidence_sufficient", True) else 0,
+            data.get("missing_information", ""),
+            1 if data.get("human_review_needed", True) else 0,
+            1 if data.get("can_resolve_from_existing_evidence", False) else 0,
+            1 if data.get("remediation_ready", True) else 0,
+            data.get("model_used", config.GEMINI_MODEL),
             data.get("evidence_hash", ""), data["created_at"]
         ))
+
+def insert_ai_decision_history(entry: Dict[str, Any]):
+    with db_session() as conn:
+        conn.execute("""
+            INSERT INTO ai_decision_history (
+                id, finding_id, evidence_reviewed, decision, decision_reason,
+                additional_info_required, final_recommendation, iteration,
+                is_reassessment, model_used, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            entry["id"], entry["finding_id"], entry["evidence_reviewed"],
+            entry["decision"], entry["decision_reason"],
+            entry.get("additional_info_required", ""),
+            entry["final_recommendation"], int(entry.get("iteration", 1)),
+            1 if entry.get("is_reassessment", False) else 0,
+            entry.get("model_used", ""), entry["created_at"]
+        ))
+
+def get_decision_history(finding_id: str) -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT * FROM ai_decision_history WHERE finding_id = ? ORDER BY iteration ASC, created_at ASC",
+            (finding_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+def count_reassessments(finding_id: str) -> int:
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM ai_decision_history WHERE finding_id = ? AND is_reassessment = 1",
+            (finding_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+def get_related_findings_evidence(assessment_id: str, host: str, exclude_finding_id: str, limit: int = 5) -> List[Dict[str, Any]]:
+    """Retrieve related stored findings from the same assessment or target host (read-only)."""
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, title, source_scanner, check_id, port, service, original_severity, evidence, raw_output, created_at
+            FROM findings
+            WHERE id != ?
+              AND (assessment_id = ? OR host = ?)
+            ORDER BY CASE WHEN assessment_id = ? THEN 0 ELSE 1 END, created_at DESC
+            LIMIT ?
+            """,
+            (exclude_finding_id, assessment_id, host, assessment_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 def update_finding_review(finding_id: str, review_status: str):
     with db_session() as conn:

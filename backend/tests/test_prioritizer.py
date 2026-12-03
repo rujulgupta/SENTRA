@@ -32,6 +32,7 @@ def test_prioritize_localhost_db_not_treated_as_public():
     assert prioritized["sentra_priority"] == "Medium"
     assert prioritized["priority_score"] < 65
     assert "localhost" in prioritized["priority_reason"]
+    assert "other network interfaces" in prioritized["priority_reason"]
 
 def test_classify_finding_categories():
     swagger = {
@@ -45,16 +46,41 @@ def test_classify_finding_categories():
         "check_id": "http-missing-security-headers",
         "source_scanner": "Nuclei",
         "original_severity": "Low",
+        "evidence": "Matched endpoint: https://example.com/",
+        "evidence_status": "Supported",
     }
-    cve_vuln = {
+    cve_banner_only = {
+        "title": "OpenSSH Service Banner",
+        "cve_id": "CVE-2024-0001",
+        "source_scanner": "Nmap",
+        "original_severity": "High",
+        "evidence": "Nmap observed open port 22/tcp.\nService: ssh\nFingerprint: OpenSSH 8.9",
+        "evidence_status": "Supported",
+        "confidence": 1.0,
+    }
+    cve_incomplete = {
+        "title": "Possible CVE Exposure",
+        "cve_id": "CVE-2024-0001",
+        "source_scanner": "Nuclei",
+        "original_severity": "High",
+        "evidence": "Matched endpoint: https://example.com/",
+        "evidence_status": "Incomplete",
+        "confidence": 0.5,
+    }
+    cve_verified = {
         "title": "Known CVE Vulnerability",
         "cve_id": "CVE-2024-0001",
         "source_scanner": "Nuclei",
         "original_severity": "High",
+        "evidence": "Matched endpoint: https://example.com/vuln\nObserved values: vulnerable-token-leak",
+        "evidence_status": "Supported",
+        "confidence": 0.95,
     }
     assert classify_finding(swagger) == "Informational Observation"
     assert classify_finding(headers) == "Potential Vulnerability"
-    assert classify_finding(cve_vuln) == "Verified Vulnerability"
+    assert classify_finding(cve_banner_only) == "Potential Vulnerability"
+    assert classify_finding(cve_incomplete) == "Potential Vulnerability"
+    assert classify_finding(cve_verified) == "Verified Vulnerability"
 
 def test_prioritize_missing_header_downgrade():
     finding = {
