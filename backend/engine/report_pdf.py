@@ -29,22 +29,25 @@ def generate_assessment_pdf(assessment: Dict[str, Any], findings: List[Dict[str,
         parent=styles["Normal"],
         fontName="Helvetica-Bold",
         fontSize=20,
+        leading=26,
         textColor=colors.HexColor("#292b26"),
-        spaceAfter=4
+        spaceAfter=6
     )
     subtitle_style = ParagraphStyle(
         "SubTitle",
         parent=styles["Normal"],
         fontName="Helvetica",
         fontSize=10,
+        leading=14,
         textColor=colors.HexColor("#77766f"),
-        spaceAfter=15
+        spaceAfter=14
     )
     h2_style = ParagraphStyle(
         "Heading2Custom",
         parent=styles["Heading2"],
         fontName="Helvetica-Bold",
         fontSize=14,
+        leading=18,
         textColor=colors.HexColor("#655544"),
         spaceBefore=14,
         spaceAfter=6
@@ -75,7 +78,8 @@ def generate_assessment_pdf(assessment: Dict[str, Any], findings: List[Dict[str,
 
     # 1. Header & Branding
     story.append(Paragraph("SENTRA — Security Assessment Report", brand_style))
-    story.append(Paragraph("Evidence-Based Vulnerability Intelligence & Prioritization", subtitle_style))
+    story.append(Spacer(1, 2))
+    story.append(Paragraph("Evidence-Based Vulnerability Intelligence &amp; Prioritization", subtitle_style))
     story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#655544"), spaceAfter=15))
 
     # 2. Executive Meta Table
@@ -118,6 +122,12 @@ def generate_assessment_pdf(assessment: Dict[str, Any], findings: List[Dict[str,
         ('BOTTOMPADDING', (0,0), (-1,-1), 6),
     ]))
     story.append(meta_table)
+    story.append(Spacer(1, 8))
+    story.append(Paragraph(
+        "<b>Security Score Methodology:</b> Score starts at 100 and deducts deterministic points per finding by SENTRA Priority "
+        "(Critical: -20, High: -10, Medium: -5, Low: -2, Informational: 0; minimum 0). It reflects observed exposure within the selected scan profile only.",
+        body_style
+    ))
     story.append(Spacer(1, 15))
 
     # 3. Executive Summary
@@ -192,7 +202,7 @@ def generate_assessment_pdf(assessment: Dict[str, Any], findings: List[Dict[str,
 
             detail_blocks = [
                 Paragraph(f"<b>{idx}. {escape(str(f.get('title', '')))}</b> [{escape(str(f.get('id', '')))}]", bold_body),
-                Paragraph(f"<b>Asset:</b> {escape(str(f.get('host', '')))}:{escape(str(f.get('port', '')))} | <b>Priority:</b> {escape(str(f.get('sentra_priority', '')))} | <b>Scanner Severity:</b> {escape(str(f.get('original_severity', '')))}", body_style),
+                Paragraph(f"<b>Asset:</b> {escape(str(f.get('host', '')))}:{escape(str(f.get('port', '')))} | <b>Priority:</b> {escape(str(f.get('sentra_priority', '')))} | <b>Scanner Severity:</b> {escape(str(f.get('original_severity', '')))} | <b>Classification:</b> {escape(str(f.get('classification', 'Potential Vulnerability')))}", body_style),
                 Spacer(1, 4),
                 Paragraph(f"<b>Description:</b> {escape(str(f.get('description', '')))}", body_style),
                 Spacer(1, 4),

@@ -50,6 +50,8 @@ class FindingResponse(BaseModel):
     evidence_status: str
     confidence_status: Optional[str] = "Supported"
     review_status: str
+    classification: Optional[str] = "Potential Vulnerability"
+    deployment_context: Optional[str] = "external"
     created_at: str
     ai_analysis_status: Optional[str] = "pending"
     ai_analysis: Optional[AIAnalysisResponse] = None
@@ -77,6 +79,8 @@ class AssessmentResponse(BaseModel):
     security_score: int
     scanner_info: Optional[str] = "{}"
     error_message: Optional[str] = ""
+    ai_analyzed_count: int = 0
+    activity_logs: List[Dict[str, str]] = Field(default_factory=list)
 
 class ComparisonRequest(BaseModel):
     assessment_id_a: Optional[str] = None

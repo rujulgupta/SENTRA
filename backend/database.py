@@ -49,7 +49,8 @@ def init_db():
             info_count INTEGER DEFAULT 0,
             security_score INTEGER DEFAULT 100,
             scanner_info TEXT DEFAULT '{}',
-            error_message TEXT DEFAULT ''
+            error_message TEXT DEFAULT '',
+            activity_logs TEXT DEFAULT '[]'
         );
 
         CREATE TABLE IF NOT EXISTS findings (
@@ -98,20 +99,28 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_findings_priority ON findings(sentra_priority);
         CREATE INDEX IF NOT EXISTS idx_ai_finding ON ai_analyses(finding_id);
         """)
+        # Safe schema migration for existing SQLite databases missing activity_logs
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(assessments)").fetchall()}
+        if "activity_logs" not in cols:
+            conn.execute("ALTER TABLE assessments ADD COLUMN activity_logs TEXT DEFAULT '[]'")
 
 # Helper queries
 def create_assessment(data: Dict[str, Any]) -> str:
+    initial_logs = json.dumps([{
+        "timestamp": data["created_at"],
+        "message": data.get("stage_message", "Assessment initialized and queued"),
+    }])
     with db_session() as conn:
         conn.execute("""
             INSERT INTO assessments (
                 id, name, target, normalized_host, normalized_url, target_type,
-                scan_profile, status, stage_message, progress, created_at, started_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                scan_profile, status, stage_message, progress, created_at, started_at, activity_logs
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             data["id"], data["name"], data["target"], data["normalized_host"],
             data.get("normalized_url"), data["target_type"], data["scan_profile"],
             data.get("status", "queued"), data.get("stage_message", "Assessment queued"),
-            data.get("progress", 0), data["created_at"], data.get("started_at")
+            data.get("progress", 0), data["created_at"], data.get("started_at"), initial_logs
         ))
     return data["id"]
 
@@ -125,9 +134,23 @@ def update_assessment_status(
 ):
     now = datetime.now(timezone.utc).isoformat()
     with db_session() as conn:
-        params: list[Any] = [status, progress, stage_message, error_message]
-        sql = "UPDATE assessments SET status = ?, progress = ?, stage_message = ?, error_message = ?"
-        if status in ("completed", "failed", "partial"):
+        row = conn.execute("SELECT activity_logs FROM assessments WHERE id = ?", (assessment_id,)).fetchone()
+        logs: List[Dict[str, str]] = []
+        if row and row["activity_logs"]:
+            try:
+                logs = json.loads(row["activity_logs"])
+            except Exception:
+                logs = []
+        if stage_message:
+            if stage_message.startswith("Analyzing findings with AI") and logs and logs[0].get("message", "").startswith("Analyzing findings with AI"):
+                logs[0] = {"timestamp": now, "message": stage_message}
+            elif not logs or logs[0].get("message") != stage_message:
+                logs.insert(0, {"timestamp": now, "message": stage_message})
+        logs = logs[:25]
+
+        params: list[Any] = [status, progress, stage_message, error_message, json.dumps(logs)]
+        sql = "UPDATE assessments SET status = ?, progress = ?, stage_message = ?, error_message = ?, activity_logs = ?"
+        if status in ("completed", "failed", "partial", "cancelled"):
             sql += ", completed_at = ?"
             params.append(now)
         if scanner_info is not None:
@@ -183,15 +206,36 @@ def update_assessment_summary(assessment_id: str, counts: Dict[str, int], score:
             assessment_id
         ))
 
+def _format_assessment_row(row: sqlite3.Row, conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
+    d = dict(row)
+    raw_logs = d.get("activity_logs") or "[]"
+    try:
+        d["activity_logs"] = json.loads(raw_logs) if isinstance(raw_logs, str) else list(raw_logs)
+    except Exception:
+        d["activity_logs"] = []
+    if conn is not None:
+        cnt = conn.execute(
+            """
+            SELECT COUNT(*) FROM ai_analyses a
+            JOIN findings f ON f.id = a.finding_id
+            WHERE f.assessment_id = ?
+            """,
+            (d["id"],),
+        ).fetchone()[0]
+        d["ai_analyzed_count"] = int(cnt)
+    else:
+        d["ai_analyzed_count"] = 0
+    return d
+
 def get_assessment(assessment_id: str) -> Optional[Dict[str, Any]]:
     with db_session() as conn:
         row = conn.execute("SELECT * FROM assessments WHERE id = ?", (assessment_id,)).fetchone()
-        return dict(row) if row else None
+        return _format_assessment_row(row, conn) if row else None
 
 def list_assessments() -> List[Dict[str, Any]]:
     with db_session() as conn:
         rows = conn.execute("SELECT * FROM assessments ORDER BY created_at DESC").fetchall()
-        return [dict(r) for r in rows]
+        return [_format_assessment_row(r, conn) for r in rows]
 
 def _nest_ai_analysis(row: dict) -> dict:
     """Lift flat LEFT JOIN AI columns into a nested ai_analysis dict (or None)."""

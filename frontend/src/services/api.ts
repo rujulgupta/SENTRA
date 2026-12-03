@@ -43,6 +43,7 @@ export interface Assessment {
   completed_at: string | null;
   scanner_info?: string;
   error_message?: string;
+  ai_analyzed_count?: number;
   activity_logs?: ActivityLog[];
 }
 
@@ -91,6 +92,9 @@ export interface Finding {
   evidence_status?: string;
   references_json?: string;
   references?: string[];
+  review_status?: string;
+  classification?: "Informational Observation" | "Potential Vulnerability" | "Verified Vulnerability" | string;
+  deployment_context?: "local" | "private" | "external" | string;
   detection_timestamp?: string;
   created_at: string;
   ai_analysis?: AIAnalysis | null;
@@ -155,6 +159,7 @@ export interface OverviewStats {
   unique_targets_count: number;
   recent_assessments: Assessment[];
   attention_findings: Finding[];
+  score_methodology?: string;
 }
 
 const API_BASE = "/api";
@@ -215,6 +220,11 @@ export const api = {
 
   getAssessment: (id: string) => request<Assessment>(`/assessments/${id}`),
 
+  cancelAssessment: (id: string) =>
+    request<Assessment>(`/assessments/${id}/cancel`, {
+      method: "POST",
+    }),
+
   getAssessmentStatus: (id: string) =>
     request<{
       id: string;
@@ -250,6 +260,12 @@ export const api = {
   analyzeFinding: (id: string) =>
     request<{ finding_id: string; status: string; analysis: AIAnalysis }>(`/findings/${id}/analyze`, {
       method: "POST",
+    }),
+
+  updateFindingReview: (id: string, reviewStatus: string, notes?: string) =>
+    request<{ status: string; finding_id: string; review_status: string }>(`/findings/${id}/review`, {
+      method: "PATCH",
+      body: JSON.stringify({ review_status: reviewStatus, notes: notes || "" }),
     }),
 
   // Comparison

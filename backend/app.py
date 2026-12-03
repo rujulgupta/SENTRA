@@ -18,6 +18,7 @@ from database import (
     get_findings_for_assessment,
     get_all_findings,
     get_finding,
+    update_assessment_status,
     update_finding_review,
     delete_assessment as db_delete_assessment,
 )
@@ -33,8 +34,9 @@ from models import (
 from scanners.validator import validate_and_normalize_target, ValidationError
 from scanners.nmap_scanner import check_nmap_available
 from scanners.nuclei_scanner import check_nuclei_available
-from engine.job_runner import execute_scan_job
+from engine.job_runner import start_scan_job, cancel_scan_job
 from engine.ai_analyzer import analyze_finding_with_ai
+from engine.prioritizer import classify_finding, get_deployment_context, SCORE_METHODOLOGY_SUMMARY
 from engine.report_pdf import generate_assessment_pdf
 
 # Setup logging
@@ -125,6 +127,9 @@ def format_finding_dict(f: dict) -> dict:
     d["remediation_guidance"] = remediation
     d["remediation"] = remediation
 
+    d["classification"] = d.get("classification") or classify_finding(d)
+    d["deployment_context"] = d.get("deployment_context") or get_deployment_context(host)
+
     # Preserve nested ai_analysis as-is (already shaped by database._nest_ai_analysis)
     if "ai_analysis" not in d:
         d["ai_analysis"] = None
@@ -164,6 +169,7 @@ def get_dashboard_stats():
         "unique_targets_count": len(targets),
         "recent_assessments": assessments[:5],
         "attention_findings": attention_findings,
+        "score_methodology": SCORE_METHODOLOGY_SUMMARY,
     }
 
 @app.post("/api/assessments", response_model=AssessmentResponse)
@@ -222,7 +228,7 @@ async def create_new_assessment(req: AssessmentCreateRequest):
     create_assessment(assessment_data)
 
     # Launch background job asynchronously
-    asyncio.create_task(execute_scan_job(assessment_id))
+    start_scan_job(assessment_id)
 
     return get_assessment(assessment_id)
 
@@ -342,12 +348,19 @@ async def trigger_ai_analysis(finding_id: str):
         }
     }
 
+ALLOWED_REVIEW_STATUSES = {"Open", "In Progress", "Awaiting Verification", "Fixed", "Accepted Risk", "False Positive"}
+
 @app.patch("/api/findings/{finding_id}/review")
 def update_review_status(finding_id: str, req: ReviewUpdateRequest):
-    """Update human review status (Fixed, Accepted Risk, False Positive)."""
+    """Update human review status (Open, In Progress, Fixed, Accepted Risk, False Positive)."""
     f = get_finding(finding_id)
     if not f:
         raise HTTPException(status_code=404, detail=f"Finding '{finding_id}' not found.")
+    if req.review_status not in ALLOWED_REVIEW_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid review_status '{req.review_status}'. Allowed: {', '.join(sorted(ALLOWED_REVIEW_STATUSES))}."
+        )
     update_finding_review(finding_id, req.review_status)
     return {"status": "success", "finding_id": finding_id, "review_status": req.review_status}
 
@@ -467,7 +480,7 @@ def download_pdf_report(assessment_id: str):
     a = get_assessment(assessment_id)
     if not a:
         raise HTTPException(status_code=404, detail="Assessment not found.")
-    findings = get_findings_for_assessment(assessment_id)
+    findings = [format_finding_dict(f) for f in get_findings_for_assessment(assessment_id)]
 
     pdf_bytes = generate_assessment_pdf(a, findings)
     filename = f"SENTRA_Report_{assessment_id}_{a['target'].replace(':', '_')}.pdf"
@@ -478,9 +491,28 @@ def download_pdf_report(assessment_id: str):
         headers={"Content-Disposition": f'attachment; filename="{filename}"'}
     )
 
+@app.post("/api/assessments/{assessment_id}/cancel", response_model=AssessmentResponse)
+def cancel_assessment(assessment_id: str):
+    """Cancel an active assessment before completion."""
+    a = get_assessment(assessment_id)
+    if not a:
+        raise HTTPException(status_code=404, detail=f"Assessment '{assessment_id}' not found.")
+    if a["status"] in ("completed", "failed", "partial", "cancelled"):
+        raise HTTPException(status_code=400, detail=f"Assessment '{assessment_id}' is already {a['status']}.")
+    cancel_scan_job(assessment_id)
+    update_assessment_status(
+        assessment_id,
+        status="cancelled",
+        progress=100,
+        stage_message="Assessment cancelled by user.",
+        error_message="Cancelled before completion."
+    )
+    return get_assessment(assessment_id)
+
 @app.delete("/api/assessments/{assessment_id}")
 def remove_assessment(assessment_id: str):
     """Delete an assessment and its associated findings."""
+    cancel_scan_job(assessment_id)
     deleted = db_delete_assessment(assessment_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Assessment not found.")

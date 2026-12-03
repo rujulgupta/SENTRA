@@ -642,7 +642,7 @@ function Dashboard({
                   );
                 })}
               </div>
-              <p className="chart-caption"><Icon name="shield" size={13}/>{totalFindings} total findings · Severity remains separate from SENTRA suggested priority.</p>
+              <p className="chart-caption"><Icon name="shield" size={13}/>{totalFindings} total findings · {stats?.score_methodology || "Security Score starts at 100 and deducts points by SENTRA Priority (Critical -20, High -10, Medium -5, Low -2). Reflects observed checks only."}</p>
             </section>
 
             {/* SENTRA Intelligence Insight */}
@@ -952,12 +952,17 @@ function NewAssessment({
 
   const handleReview = () => {
     setTouched(true);
-    if (!isTargetFilled) {
-      setError("Please enter a target domain, URL, or IP address.");
+    const trimmed = target.trim();
+    if (!trimmed) {
+      setError("Please enter a target website URL (e.g. http://127.0.0.1:8000) or IP address.");
+      return;
+    }
+    if (/\s|[;&|`$()<>]/.test(trimmed)) {
+      setError("Target must be a single valid URL, domain, or IP address without spaces or special shell characters.");
       return;
     }
     if (!authorized) {
-      setError("You must confirm authorization before initiating a security assessment.");
+      setError("Please confirm that you own or have explicit permission to test this target.");
       return;
     }
     setError("");
@@ -992,30 +997,31 @@ function NewAssessment({
 
         <div className="final-scope">
           <span>Configured Scope</span>
-          <strong>{target}</strong>
-          <small>Profile: {scanProfile === "network" ? "Basic Network Check (Nmap)" : scanProfile === "web" ? "Website Security Check (Nuclei)" : "Comprehensive Assessment (Nmap + Nuclei)"}</small>
+          <strong>{name.trim() || `Assessment — ${target.trim()}`}</strong>
+          <small className="mono" style={{ display: "block", marginTop: "4px" }}>Target: {target.trim()}</small>
+          <small>Assessment Type: {scanProfile === "network" ? "Open Ports & Services Check" : scanProfile === "web" ? "Website Security Check" : "Full Security Assessment (Recommended)"}</small>
         </div>
 
         <div className="panel" style={{ padding: "18px", maxWidth: "600px", margin: "0 auto 20px", textAlign: "left", fontSize: "14px", lineHeight: "1.6" }}>
-          <strong>Assessment Boundaries:</strong>
+          <strong>What SENTRA will do automatically:</strong>
           <ul style={{ paddingLeft: "20px", marginTop: "8px", color: "var(--muted)" }}>
-            <li>Testing is strictly restricted to the explicit target address entered above.</li>
-            <li>No automated sub-domain brute-forcing or out-of-scope subnet scanning will occur.</li>
-            <li>Destructive checks, exploitation payloads, and credential brute-forcing are excluded by default.</li>
-            <li>All findings will be parsed, normalized, prioritized, and analyzed using AI.</li>
+            <li>Verify that the target is within your authorized scope and block unsafe cloud metadata or restricted destinations.</li>
+            <li>Run safe, non-destructive security checks without brute-forcing or exploiting your system.</li>
+            <li>Prioritize findings automatically and generate plain-English explanations and fix steps with Gemini AI.</li>
+            <li>You do not need to run any scanner commands manually.</li>
           </ul>
         </div>
 
         {error && (
           <div className="import-error-banner" style={{ maxWidth: "600px", margin: "0 auto 20px" }}>
-            <Icon name="alert"/><div><strong>Scan Initiation Failed</strong><p>{error}</p></div>
+            <Icon name="alert"/><div><strong>Could Not Start Assessment</strong><p>{error}</p></div>
           </div>
         )}
 
         <div className="confirmation-actions">
           <Button variant="secondary" onClick={() => setStep(0)} disabled={submitting}>Back to Configuration</Button>
           <Button onClick={handleStartScan} disabled={submitting}>
-            {submitting ? "Initiating Scanners…" : <><Icon name="shield" size={16}/> Start Security Check</>}
+            {submitting ? "Starting Assessment…" : <><Icon name="shield" size={16}/> Start Assessment</>}
           </Button>
         </div>
       </section>
@@ -1027,8 +1033,8 @@ function NewAssessment({
       <section className="page-heading assessment-heading">
         <div>
           <p className="eyebrow">Assessments / New</p>
-          <h1>Scan a Target</h1>
-          <p>Configure an authorized security assessment using Nmap and Nuclei.</p>
+          <h1>New Security Assessment</h1>
+          <p>Enter an authorized target below — SENTRA runs the checks, prioritizes risks, and explains how to fix them automatically.</p>
         </div>
         <div className="step-indicator">
           <span className="done">1</span><i/><span className="">2</span><small>Configure</small>
@@ -1047,14 +1053,14 @@ function NewAssessment({
               </div>
 
               <label className={`field ${touched && !isTargetFilled ? "field-error" : ""}`}>
-                Target address
+                Target URL, domain, or IP address
                 <input
                   value={target}
                   onChange={(e) => { setTarget(e.target.value); setError(""); }}
-                  placeholder="e.g. example.com, https://app.example.com, or 192.0.2.10"
+                  placeholder="e.g. http://127.0.0.1:8000, localhost, or https://example.com"
                   autoFocus
                 />
-                <small>{touched && !isTargetFilled ? "A valid target is required." : "Accepts domain names, website URLs, or IPv4 addresses."}</small>
+                <small>{touched && !isTargetFilled ? "Please enter an authorized target URL or IP address." : "Examples: http://127.0.0.1:8000 (local test app), localhost, or https://your-authorized-site.com"}</small>
               </label>
 
               <label className="field">
@@ -1062,13 +1068,13 @@ function NewAssessment({
                 <input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="e.g. Production Web & Gateway Assessment"
+                  placeholder="e.g. Local Web App Security Check"
                 />
               </label>
 
               <div className="format-help">
                 <Icon name="shield" size={16}/>
-                <span><strong>Server-side Scope Enforcement:</strong> Private internal IPs (e.g. 10.x, 192.168.x), AWS/GCP metadata endpoints (169.254.169.254), and local system files are blocked for security.</span>
+                <span><strong>Authorized Scope Only:</strong> Only test targets you own or have explicit permission to assess (such as your local lab app). Cloud metadata endpoints (169.254.169.254) and unsafe characters are automatically blocked.</span>
               </div>
             </div>
           </section>
@@ -1104,8 +1110,8 @@ function NewAssessment({
             <div className="section-number">3</div>
             <div className="section-content">
               <div className="section-title">
-                <h2>Select a scan profile</h2>
-                <p>Choose an approved scanning workflow tailored to your target.</p>
+                <h2>Choose what to check</h2>
+                <p>Pick a preset below — SENTRA configures all safe checks automatically.</p>
               </div>
 
               <div style={{ display: "grid", gap: "12px" }}>
@@ -1121,12 +1127,12 @@ function NewAssessment({
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <div>
-                      <strong style={{ fontSize: "15px" }}>A. Basic Network Check</strong>
+                      <strong style={{ fontSize: "15px" }}>A. Open Ports &amp; Services Check</strong>
                       <p style={{ margin: "4px 0 0", color: "var(--muted)", fontSize: "13px" }}>
-                        Uses Nmap for conservative host discovery, open port scanning, and service version detection.
+                        Finds which network ports and services are reachable on your target (fast, non-destructive check).
                       </p>
                     </div>
-                    <Badge tone={scanProfile === "network" ? "stable" : "info"}>Nmap</Badge>
+                    <Badge tone={scanProfile === "network" ? "stable" : "info"}>Ports &amp; Services</Badge>
                   </div>
                 </div>
 
@@ -1144,10 +1150,10 @@ function NewAssessment({
                     <div>
                       <strong style={{ fontSize: "15px" }}>B. Website Security Check</strong>
                       <p style={{ margin: "4px 0 0", color: "var(--muted)", fontSize: "13px" }}>
-                        Uses Nuclei with reviewed, non-destructive templates for security misconfigurations, exposed sensitive files, and outdated technologies.
+                        Checks a web URL for missing security headers, exposed configuration files, and TLS/SSL issues.
                       </p>
                     </div>
-                    <Badge tone={scanProfile === "web" ? "stable" : "info"}>Nuclei</Badge>
+                    <Badge tone={scanProfile === "web" ? "stable" : "info"}>Web App</Badge>
                   </div>
                 </div>
 
@@ -1163,12 +1169,12 @@ function NewAssessment({
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <div>
-                      <strong style={{ fontSize: "15px" }}>C. Comprehensive Assessment (Recommended)</strong>
+                      <strong style={{ fontSize: "15px" }}>C. Full Security Assessment (Recommended)</strong>
                       <p style={{ margin: "4px 0 0", color: "var(--muted)", fontSize: "13px" }}>
-                        Combines Nmap network discovery with Nuclei web vulnerability checks into a unified intelligence report.
+                        Combines port/service discovery with website security checks, automatic risk prioritization, and AI fix guidance.
                       </p>
                     </div>
-                    <Badge tone={scanProfile === "comprehensive" ? "stable" : "info"}>Nmap + Nuclei</Badge>
+                    <Badge tone={scanProfile === "comprehensive" ? "stable" : "info"}>Complete</Badge>
                   </div>
                 </div>
               </div>
@@ -1213,19 +1219,34 @@ function ScanProgress({
 }) {
   const [assessment, setAssessment] = useState<Assessment | null>(null);
   const [error, setError] = useState("");
+  const [cancelling, setCancelling] = useState(false);
   const pollTimerRef = useRef<number | null>(null);
 
   const fetchStatus = useCallback(async () => {
     try {
       const data = await api.getAssessment(assessmentId);
       setAssessment(data);
-      if (data.status === "completed" || data.status === "failed") {
+      if (["completed", "partial", "failed", "cancelled"].includes(data.status)) {
         if (pollTimerRef.current) clearInterval(pollTimerRef.current);
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to poll assessment status");
     }
   }, [assessmentId]);
+
+  const handleCancelAssessment = async () => {
+    if (cancelling) return;
+    try {
+      setCancelling(true);
+      const updated = await api.cancelAssessment(assessmentId);
+      setAssessment(updated);
+      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to cancel assessment");
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   useEffect(() => {
     fetchStatus();
@@ -1248,6 +1269,8 @@ function ScanProgress({
 
   const isCompleted = assessment?.status === "completed" || assessment?.status === "partial";
   const isFailed = assessment?.status === "failed";
+  const isCancelled = assessment?.status === "cancelled";
+  const isRunning = !isCompleted && !isFailed && !isCancelled;
   const progressPercent = assessment?.progress || 10;
   const stageSteps = ["Scope validation", "Service discovery", "Vulnerability checks", "Finding normalization", "AI analysis", "Assessment complete"];
 
@@ -1265,7 +1288,7 @@ function ScanProgress({
       <section className="page-heading progress-heading">
         <div>
           <p className="eyebrow">Assessment Job · {assessmentId}</p>
-          <h1>{isCompleted ? "Assessment Complete" : isFailed ? "Assessment Failed" : "Assessment in Progress"}</h1>
+          <h1>{isCompleted ? "Assessment Complete" : isCancelled ? "Assessment Cancelled" : isFailed ? "Assessment Failed" : "Assessment in Progress"}</h1>
           <p>
             {assessment?.name || "Target Assessment"} · <span className="mono">{assessment?.target}</span> · Started {assessment ? new Date(assessment.created_at).toLocaleTimeString() : ""}
           </p>
@@ -1294,12 +1317,12 @@ function ScanProgress({
           <section className={`panel status-panel ${isCompleted ? "completed" : isFailed ? "failed" : "running"}`}>
             <div className="status-top">
               <div>
-                <Badge tone={isCompleted ? "stable" : isFailed ? "failed" : "running"}>
+                <Badge tone={isCompleted ? "stable" : (isFailed || isCancelled) ? "failed" : "running"}>
                   {assessment?.status.toUpperCase()}
                 </Badge>
                 <p className="eyebrow">Current Stage</p>
                 <h2>{assessment?.stage_message || "Executing scan..."}</h2>
-                <p>{isCompleted ? "All authorized checks completed. Results normalized and analyzed." : isFailed ? (assessment?.error_message || "Scan terminated with an error.") : "Backend workers are executing the configured scan profile."}</p>
+                <p>{isCompleted ? "All authorized checks completed. Findings are prioritized and ready for review." : isCancelled ? "The assessment was stopped before completion." : isFailed ? (assessment?.error_message || "Scan terminated with an error.") : "Automated workers are running your selected security checks."}</p>
               </div>
               <div className="progress-value">
                 <strong>{progressPercent}%</strong>
@@ -1359,10 +1382,19 @@ function ScanProgress({
             <div><dt>Target</dt><dd className="mono">{assessment?.target}</dd></div>
             <div><dt>Profile</dt><dd style={{ textTransform: "capitalize" }}>{assessment?.scan_profile}</dd></div>
             <div><dt>Findings Identified</dt><dd><strong>{assessment?.findings_count || 0}</strong></dd></div>
-            <div><dt>Score</dt><dd><strong>{assessment?.security_score || 100} / 100</strong></dd></div>
+            <div><dt>AI Analyzed</dt><dd><strong>{assessment?.ai_analyzed_count ?? 0} / {assessment?.findings_count || 0}</strong></dd></div>
+            <div><dt>Security Score</dt><dd><strong>{assessment?.security_score ?? 100} / 100</strong></dd></div>
           </dl>
+          <p style={{ fontSize: "12px", color: "var(--muted)", marginTop: "8px", lineHeight: "1.45" }}>
+            Score starts at 100 and deducts points per finding by SENTRA Priority (Critical -20, High -10, Medium -5, Low -2, Informational 0). Measures observed exposure only.
+          </p>
 
           <div className="progress-actions">
+            {isRunning && (
+              <Button variant="danger" onClick={handleCancelAssessment} disabled={cancelling}>
+                <Icon name="close" size={14}/> {cancelling ? "Cancelling…" : "Cancel Assessment"}
+              </Button>
+            )}
             {isCompleted && (
               <>
                 <Button onClick={() => openResults(assessmentId)}><Icon name="arrow" size={14}/> View Findings ({assessment?.findings_count || 0})</Button>
@@ -1522,7 +1554,7 @@ function FindingsExplorer({
                     <tr key={finding.id} className="clickable-row" onClick={() => openFinding(finding)}>
                       <td>
                         <strong>{finding.title}</strong>
-                        <span>{checkId}</span>
+                        <span>{finding.classification || "Potential Vulnerability"}{checkId ? ` · ${checkId}` : ""}{finding.review_status && finding.review_status !== "Open" ? ` · Review: ${finding.review_status}` : ""}</span>
                       </td>
                       <td className="mono">
                         {host}{port ? `:${port}` : ""}
@@ -1574,6 +1606,10 @@ function FindingDetails({
   const [loading, setLoading] = useState(true);
   const [rawOpen, setRawOpen] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [reviewStatus, setReviewStatus] = useState("Open");
+  const [savingReview, setSavingReview] = useState(false);
+  const [reviewSaved, setReviewSaved] = useState(false);
+  const [reviewError, setReviewError] = useState("");
   const [error, setError] = useState("");
   const [aiError, setAiError] = useState("");
 
@@ -1583,12 +1619,30 @@ function FindingDetails({
       setError("");
       const data = await api.getFinding(findingId);
       setFinding(data);
+      setReviewStatus(data.review_status || "Open");
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to load finding");
     } finally {
       setLoading(false);
     }
   }, [findingId]);
+
+  const handleSaveReview = async () => {
+    if (!finding || savingReview) return;
+    try {
+      setSavingReview(true);
+      setReviewError("");
+      setReviewSaved(false);
+      await api.updateFindingReview(finding.id, reviewStatus);
+      setFinding((prev) => prev ? { ...prev, review_status: reviewStatus } : prev);
+      setReviewSaved(true);
+      setTimeout(() => setReviewSaved(false), 2500);
+    } catch (err: unknown) {
+      setReviewError(err instanceof Error ? err.message : "Failed to save review status");
+    } finally {
+      setSavingReview(false);
+    }
+  };
 
   useEffect(() => {
     loadFinding();
@@ -1657,11 +1711,11 @@ function FindingDetails({
           <Badge tone={finding.sentra_priority}>{finding.sentra_priority}</Badge>
         </div>
         <dl className="finding-header-meta">
+          <div><dt>Classification</dt><dd><Badge tone={finding.classification === "Verified Vulnerability" ? "Critical" : finding.classification === "Informational Observation" ? "Informational" : "Medium"}>{finding.classification || "Potential Vulnerability"}</Badge></dd></div>
           <div><dt>Original Scanner Severity</dt><dd><Badge tone={finding.original_severity}>{finding.original_severity}</Badge></dd></div>
           <div><dt>SENTRA Priority</dt><dd><Badge tone={finding.sentra_priority}>{finding.sentra_priority}</Badge></dd></div>
-          <div><dt>Source Scanner</dt><dd style={{ textTransform: "capitalize" }}>{finding.source_scanner}</dd></div>
-          <div><dt>Detection Date</dt><dd>{new Date(finding.created_at).toLocaleDateString()}</dd></div>
-          <div><dt>Confidence</dt><dd><span className={`evidence-badge ${confidence ? confidence.toLowerCase().replace(" ", "-") : "supported"}`}>{confidence}</span></dd></div>
+          <div><dt>Deployment Context</dt><dd style={{ textTransform: "capitalize" }}>{finding.deployment_context || "external"}</dd></div>
+          <div><dt>Review Status</dt><dd>{finding.review_status || "Open"}</dd></div>
         </dl>
       </section>
 
@@ -1677,7 +1731,7 @@ function FindingDetails({
           <section className="panel evidence-panel">
             <div className="section-kicker">
               <span>01</span>
-              <div><p className="eyebrow">Source of Record</p><h2>Original Scanner Evidence</h2></div>
+              <div><p className="eyebrow">Observed Scanner Output (Source of Record)</p><h2>Original Scanner Evidence</h2></div>
               <Badge tone={confidence}>{confidence}</Badge>
             </div>
             <div className="evidence-grid">
@@ -1712,7 +1766,7 @@ function FindingDetails({
           <section className="panel analysis-section">
             <div className="section-kicker">
               <span>02</span>
-              <div><p className="eyebrow">Grounded AI Analysis</p><h2>Plain-English Explanation</h2></div>
+              <div><p className="eyebrow">AI-Generated Interpretation (Requires Human Review)</p><h2>Plain-English Explanation</h2></div>
               {!ai && (
                 <Button variant="secondary" onClick={handleTriggerAI} disabled={analyzing}>
                   <Icon name="sparkles" size={14}/> {analyzing ? "Analyzing…" : "Run AI Analysis"}
@@ -1744,7 +1798,7 @@ function FindingDetails({
               <>
                 <div className="guidance-warning">
                   <Icon name="sparkles" size={15}/>
-                  <span>Generated by SENTRA AI ({ai.model_used}). Evidence-grounded guidance for non-experts.</span>
+                  <span>AI-Generated Interpretation ({ai.model_used}) — Separate from raw scanner evidence above. Please confirm findings before making production changes.</span>
                 </div>
                 <div className="explanation-grid">
                   <div>
@@ -1834,10 +1888,37 @@ function FindingDetails({
             </div>
             <p style={{ marginTop: "12px", lineHeight: "1.5" }}>{rationale}</p>
             <div className="reason-factors" style={{ marginTop: "16px" }}>
+              <div><span>Classification</span><strong>{finding.classification || "Potential Vulnerability"}</strong></div>
+              <div><span>Deployment Context</span><strong style={{ textTransform: "capitalize" }}>{finding.deployment_context || "external"}</strong></div>
               <div><span>Original Scanner Severity</span><strong>{finding.original_severity}</strong></div>
               <div><span>Priority Score</span><strong>{finding.priority_score} / 100</strong></div>
               <div><span>Confidence Status</span><strong>{confidence}</strong></div>
               <div><span>Source Scanner</span><strong>{finding.source_scanner}</strong></div>
+            </div>
+          </section>
+
+          <section className="panel priority-card">
+            <div className="section-kicker">
+              <span>06</span>
+              <div><p className="eyebrow">Human Verification</p><h2>Review Status</h2></div>
+            </div>
+            <label className="field" style={{ marginTop: "8px" }}>
+              Reviewer decision
+              <select value={reviewStatus} onChange={(e) => { setReviewStatus(e.target.value); setReviewSaved(false); setReviewError(""); }}>
+                <option value="Open">Open</option>
+                <option value="In Progress">In Progress</option>
+                <option value="Awaiting Verification">Awaiting Verification</option>
+                <option value="Fixed">Fixed</option>
+                <option value="Accepted Risk">Accepted Risk</option>
+                <option value="False Positive">False Positive</option>
+              </select>
+            </label>
+            {reviewError && <p className="validation-message" style={{ marginTop: "8px" }}>{reviewError}</p>}
+            {reviewSaved && <p style={{ color: "var(--accent, #56725b)", fontSize: "13px", marginTop: "8px" }}>Review status saved.</p>}
+            <div style={{ marginTop: "12px" }}>
+              <Button onClick={handleSaveReview} disabled={savingReview}>
+                {savingReview ? "Saving…" : "Save Review Status"}
+              </Button>
             </div>
           </section>
 
@@ -2197,6 +2278,9 @@ function ReportsPage({
                 <div><small>Total Findings</small><strong>{selectedAssessment.findings_count}</strong></div>
                 <div><small>Critical & High</small><strong>{selectedAssessment.critical_count + selectedAssessment.high_count}</strong></div>
               </div>
+              <p style={{ fontSize: "12px", color: "var(--muted)", marginTop: "8px" }}>
+                <strong>Score Methodology &amp; Limitations:</strong> Starts at 100 and deducts points by SENTRA Priority (Critical: -20, High: -10, Medium: -5, Low: -2, Informational: 0; minimum 0). Scores summarize findings detected by the selected scan profile and do not guarantee the absence of undetected vulnerabilities.
+              </p>
 
               <div className="report-title"><span>02</span><h3>Severity Breakdown</h3></div>
               <div className="report-severity">

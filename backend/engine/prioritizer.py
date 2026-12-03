@@ -1,10 +1,12 @@
 """
 SENTRA Deterministic Risk-Prioritization Engine
 ==============================================
-Calculates practical risk priority, scoring, and documented rationale.
-Guarantees consistent, testable, evidence-based prioritization.
+Calculates practical risk priority, exposure context, finding classification,
+scoring, and documented rationale. Guarantees consistent, testable,
+evidence-based prioritization without fabricating vulnerabilities.
 """
 
+import ipaddress
 from typing import Any, Dict, List, Tuple
 
 # Base numeric severity mapping
@@ -25,25 +27,79 @@ SCORE_PENALTIES = {
     "Informational": 0,
 }
 
+SCORE_METHODOLOGY_SUMMARY = (
+    "Starts at 100 and deducts points per finding by SENTRA Priority "
+    "(Critical: -20, High: -10, Medium: -5, Low: -2, Informational: 0; floor 0). "
+    "Reflects observed exposure within the executed checks only and does not guarantee the absence of other risks."
+)
+
+
+def get_deployment_context(host: str) -> str:
+    """Classify host deployment context as 'local', 'private', or 'external'."""
+    h = (host or "").strip().lower()
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return "local"
+    try:
+        ip_obj = ipaddress.ip_address(h)
+        if ip_obj.is_loopback:
+            return "local"
+        if ip_obj.is_private:
+            return "private"
+    except ValueError:
+        if h.endswith(".local"):
+            return "local"
+    return "external"
+
+
+def classify_finding(finding: Dict[str, Any]) -> str:
+    """
+    Distinguish:
+      - 'Verified Vulnerability': confirmed CVE or explicit exploit/disclosure match
+      - 'Potential Vulnerability': security misconfiguration or exposed sensitive service requiring confirmation
+      - 'Informational Observation': open port, service banner, tech fingerprint, or API docs discovery
+    """
+    title = str(finding.get("title", "")).lower()
+    check_id = str(finding.get("check_id", "")).lower()
+    cve_id = str(finding.get("cve_id", "")).strip()
+    orig_sev = str(finding.get("original_severity", "Informational"))
+    scanner = str(finding.get("source_scanner", "")).lower()
+
+    # Informational surface/documentation/tech detections are observations, not vulnerabilities
+    info_markers = ("swagger", "openapi", "redoc", "tech-detect", "wappalyzer")
+    if orig_sev == "Informational" or any(m in title or m in check_id for m in info_markers):
+        if not cve_id and orig_sev in ("Informational", "Low"):
+            return "Informational Observation"
+
+    if scanner == "nmap" and orig_sev in ("Informational", "Low") and not cve_id:
+        return "Informational Observation"
+
+    verified_keywords = (
+        "rce", "remote code", "sql injection", "sqli", "auth bypass",
+        "git configuration", ".git/config", "directory traversal", "ssrf",
+    )
+    if cve_id or (orig_sev in ("Critical", "High") and any(k in title for k in verified_keywords)):
+        return "Verified Vulnerability"
+
+    return "Potential Vulnerability"
+
+
 def prioritize_finding(finding: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Evaluate finding evidence, exposure context, and CVE indicators to compute
-    SENTRA's suggested priority and documented rationale.
-    
-    Returns finding dict updated with:
-      - sentra_priority: 'Critical' | 'High' | 'Medium' | 'Low' | 'Informational' | 'Needs Verification'
-      - priority_score: integer 0–100
-      - priority_reason: clear explanation of factors considered
+    Evaluate finding evidence, deployment context, and CVE indicators to compute
+    SENTRA's suggested priority, classification, and documented rationale.
     """
     orig_sev = finding.get("original_severity", "Low")
     base_score = SEVERITY_WEIGHTS.get(orig_sev, 20)
-    
+
+    host = str(finding.get("host", "")).strip()
     port = str(finding.get("port", ""))
-    service = str(finding.get("service", "")).lower()
     title = str(finding.get("title", "")).lower()
+    check_id = str(finding.get("check_id", "")).lower()
     cve_id = str(finding.get("cve_id", "")).strip()
     evidence_status = finding.get("evidence_status", "Supported")
-    
+    context = get_deployment_context(host)
+    classification = classify_finding(finding)
+
     reasons = [f"Base scanner severity was rated {orig_sev}."]
     score_mod = 0
 
@@ -60,18 +116,35 @@ def prioritize_finding(finding: Dict[str, Any]) -> Dict[str, Any]:
         score_mod += 10
         reasons.append(f"Associated with documented vulnerability {cve_id}.")
 
-    # 3. Public Exposure & Sensitive Service Context
+    # 3. Deployment Context & Sensitive Service Exposure
     sensitive_db_remote = {"21", "23", "3389", "3306", "5432", "27017"}
     admin_web = {"8080", "8443", "9090", "10000"}
 
     if port in sensitive_db_remote:
-        score_mod += 15
-        reasons.append("Exposes database or administrative protocol to reachable network interface.")
+        if context == "local":
+            score_mod += 5
+            reasons.append(
+                "Service was observed on localhost (loopback) rather than a public address; "
+                "confirm whether it is bound strictly to 127.0.0.1 or all interfaces."
+            )
+        elif context == "private":
+            score_mod += 10
+            reasons.append(
+                "Database or administrative protocol is reachable on a private network interface; "
+                "verify internal firewall and access controls."
+            )
+        else:
+            score_mod += 15
+            reasons.append("Exposes database or administrative protocol to reachable network interface.")
     elif port in admin_web or "admin" in title or "dashboard" in title:
-        score_mod += 10
-        reasons.append("Potential administrative interface exposure detected.")
+        if context == "local":
+            score_mod += 5
+            reasons.append("Local web/admin service detected; confirm authentication before any external exposure.")
+        else:
+            score_mod += 10
+            reasons.append("Potential administrative interface exposure detected.")
 
-    # 4. Critical impact keywords
+    # 4. Critical impact vs informational surface indicators
     if any(k in title for k in ["rce", "remote code", "sql injection", "sqli", "auth bypass", "unauthenticated"]):
         score_mod += 20
         reasons.append("Indicates potential unauthorized code execution or authentication bypass.")
@@ -79,14 +152,15 @@ def prioritize_finding(finding: Dict[str, Any]) -> Dict[str, Any]:
         score_mod += 15
         reasons.append("Indicates file access or server-side request manipulation exposure.")
     elif "header" in title and "missing" in title:
-        # Missing defensive header is hygiene, not remote exploit
         if orig_sev in ("High", "Critical"):
             score_mod -= 20
-            reasons.append("Missing HTTP header is a defensive configuration gap rather than an active exploit.")
+        reasons.append("Missing HTTP header is a defensive configuration gap rather than an active exploit.")
+    elif any(k in title or k in check_id for k in ("swagger", "openapi", "redoc", "tech-detect", "wappalyzer")):
+        reasons.append("API documentation or technology fingerprint is an informational observation, not a confirmed vulnerability.")
 
     # Compute final priority score (clamped between 5 and 100)
     final_score = max(5, min(100, base_score + score_mod))
-    
+
     # Determine priority category
     if evidence_status == "Needs Verification" and final_score >= 60:
         suggested_priority = "Needs Verification"
@@ -104,15 +178,18 @@ def prioritize_finding(finding: Dict[str, Any]) -> Dict[str, Any]:
     finding["sentra_priority"] = suggested_priority
     finding["priority_score"] = final_score
     finding["priority_reason"] = " ".join(reasons)
-    
+    finding["classification"] = classification
+    finding["deployment_context"] = context
+
     return finding
+
 
 def calculate_assessment_summary(findings: List[Dict[str, Any]]) -> Tuple[Dict[str, int], int]:
     """
-    Calculate deterministic summary counts and system security score (0–100).
-    
+    Calculate deterministic summary counts and system security score (0-100).
+
     Formula:
-      score = 100 - sum(SCORE_PENALTIES[severity])
+      score = 100 - sum(SCORE_PENALTIES[priority])
       score = max(0, score)
     """
     counts = {
@@ -123,7 +200,7 @@ def calculate_assessment_summary(findings: List[Dict[str, Any]]) -> Tuple[Dict[s
         "Low": 0,
         "Informational": 0,
     }
-    
+
     deductions = 0
     for f in findings:
         sev = f.get("sentra_priority") or f.get("original_severity", "Informational")

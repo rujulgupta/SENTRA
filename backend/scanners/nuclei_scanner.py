@@ -1,5 +1,7 @@
 import json
 import logging
+import os
+from pathlib import Path
 import subprocess
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Tuple
@@ -50,12 +52,21 @@ def run_nuclei_scan(assessment_id: str, target_url: str) -> List[Dict[str, Any]]
         "-u", target_url,
         "-j",
         "-silent",
-        "-tags", "misconfig,exposure,tech,ssl,token",
+        "-duc",
         "-exclude-tags", "dos,fuzz,intrusive,destructive,bruteforce",
         "-rate-limit", "30",
         "-timeout", "5",
-        "-retries", "1"
+        "-retries", "1",
+        "-max-host-error", "10",
     ]
+
+    templates_root = Path(os.path.expanduser("~")) / "nuclei-templates"
+    safe_subdirs = ["ssl", "http/misconfiguration", "http/exposures", "http/technologies"]
+    selected_dirs = [str(templates_root / sub) for sub in safe_subdirs if (templates_root / sub).is_dir()]
+    if selected_dirs:
+        for d in selected_dirs:
+            args.extend(["-t", d])
+    args.extend(["-tags", "misconfig,exposure,tech,ssl,token"])
 
     logger.info("Starting Nuclei scan: %s", " ".join(args))
 

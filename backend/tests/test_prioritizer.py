@@ -3,7 +3,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from engine.prioritizer import prioritize_finding, calculate_assessment_summary
+from engine.prioritizer import prioritize_finding, calculate_assessment_summary, classify_finding
 
 def test_prioritize_db_exposure():
     finding = {
@@ -17,6 +17,44 @@ def test_prioritize_db_exposure():
     assert prioritized["priority_score"] >= 65
     assert prioritized["sentra_priority"] in ("High", "Critical")
     assert "database or administrative protocol" in prioritized["priority_reason"]
+
+def test_prioritize_localhost_db_not_treated_as_public():
+    finding = {
+        "title": "Potentially Sensitive Service Exposed (MySQL on Port 3306)",
+        "original_severity": "Medium",
+        "host": "127.0.0.1",
+        "port": "3306",
+        "service": "mysql",
+        "evidence_status": "Supported"
+    }
+    prioritized = prioritize_finding(finding)
+    assert prioritized["deployment_context"] == "local"
+    assert prioritized["sentra_priority"] == "Medium"
+    assert prioritized["priority_score"] < 65
+    assert "localhost" in prioritized["priority_reason"]
+
+def test_classify_finding_categories():
+    swagger = {
+        "title": "Public Swagger API - Detect",
+        "check_id": "swagger-api",
+        "source_scanner": "Nuclei",
+        "original_severity": "Informational",
+    }
+    headers = {
+        "title": "HTTP Missing Security Headers",
+        "check_id": "http-missing-security-headers",
+        "source_scanner": "Nuclei",
+        "original_severity": "Low",
+    }
+    cve_vuln = {
+        "title": "Known CVE Vulnerability",
+        "cve_id": "CVE-2024-0001",
+        "source_scanner": "Nuclei",
+        "original_severity": "High",
+    }
+    assert classify_finding(swagger) == "Informational Observation"
+    assert classify_finding(headers) == "Potential Vulnerability"
+    assert classify_finding(cve_vuln) == "Verified Vulnerability"
 
 def test_prioritize_missing_header_downgrade():
     finding = {
