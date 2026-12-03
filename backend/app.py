@@ -35,7 +35,11 @@ from scanners.validator import validate_and_normalize_target, ValidationError
 from scanners.nmap_scanner import check_nmap_available
 from scanners.nuclei_scanner import check_nuclei_available
 from engine.job_runner import start_scan_job, cancel_scan_job
-from engine.ai_analyzer import analyze_finding_with_ai
+from engine.ai_analyzer import (
+    analyze_finding_with_ai,
+    analyze_findings_batch_with_ai,
+    AIProviderUnavailableError,
+)
 from engine.prioritizer import classify_finding, get_deployment_context, SCORE_METHODOLOGY_SUMMARY
 from engine.report_pdf import generate_assessment_pdf
 
@@ -305,8 +309,8 @@ def get_single_finding(finding_id: str):
     return format_finding_dict(f)
 
 @app.post("/api/findings/{finding_id}/analyze")
-async def trigger_ai_analysis(finding_id: str):
-    """Trigger on-demand AI analysis for a finding."""
+async def trigger_ai_analysis(finding_id: str, force: bool = Query(False)):
+    """Trigger on-demand AI analysis for a finding (reusing cache unless force=true)."""
     f = get_finding(finding_id)
     if not f:
         raise HTTPException(status_code=404, detail=f"Finding '{finding_id}' not found.")
@@ -319,7 +323,12 @@ async def trigger_ai_analysis(finding_id: str):
 
     loop = asyncio.get_running_loop()
     try:
-        analysis = await loop.run_in_executor(None, analyze_finding_with_ai, f)
+        analysis = await loop.run_in_executor(None, analyze_finding_with_ai, format_finding_dict(f), force)
+    except AIProviderUnavailableError as exc:
+        logger.warning("AI analysis unavailable for finding %s (%s): %s", finding_id, exc.reason_code, exc)
+        status_code = 429 if exc.reason_code in ("daily_quota_exhausted", "rate_limited") else 503
+        headers = {"Retry-After": str(exc.retry_after_seconds)} if exc.retry_after_seconds else None
+        raise HTTPException(status_code=status_code, detail=str(exc), headers=headers)
     except Exception as exc:
         logger.error("AI analysis failed for finding %s: %s", finding_id, exc)
         raise HTTPException(
@@ -346,6 +355,68 @@ async def trigger_ai_analysis(finding_id: str):
             "model_used": analysis.get("model_used", ""),
             "created_at": analysis.get("created_at", ""),
         }
+    }
+
+@app.post("/api/assessments/{assessment_id}/analyze-pending")
+async def retry_pending_ai_analysis(assessment_id: str):
+    """Retry AI analysis only for pending findings in an assessment without re-running scanners."""
+    a = get_assessment(assessment_id)
+    if not a:
+        raise HTTPException(status_code=404, detail=f"Assessment '{assessment_id}' not found.")
+
+    findings = [format_finding_dict(f) for f in get_findings_for_assessment(assessment_id)]
+    pending = [f for f in findings if not f.get("ai_analysis")]
+    if not pending:
+        return {
+            "assessment_id": assessment_id,
+            "status": "completed",
+            "analyzed_count": 0,
+            "pending_count": 0,
+            "message": "All findings for this assessment already have AI explanations.",
+        }
+
+    # Prioritize significant findings before informational observations
+    ordered_pending = sorted(
+        pending,
+        key=lambda item: (
+            0 if (item.get("classification") != "Informational Observation" or item.get("sentra_priority") != "Informational") else 1,
+            -int(item.get("priority_score", 0)),
+        ),
+    )
+
+    loop = asyncio.get_running_loop()
+    try:
+        analyzed_map = await loop.run_in_executor(None, analyze_findings_batch_with_ai, ordered_pending, False)
+    except AIProviderUnavailableError as exc:
+        logger.warning("Pending AI retry unavailable for %s (%s): %s", assessment_id, exc.reason_code, exc)
+        status_code = 429 if exc.reason_code in ("daily_quota_exhausted", "rate_limited") else 503
+        headers = {"Retry-After": str(exc.retry_after_seconds)} if exc.retry_after_seconds else None
+        raise HTTPException(status_code=status_code, detail=str(exc), headers=headers)
+    except Exception as exc:
+        logger.error("Pending AI retry failed for %s: %s", assessment_id, exc)
+        raise HTTPException(status_code=503, detail=f"AI analysis failed: {exc}")
+
+    remaining_pending = [f for f in get_findings_for_assessment(assessment_id) if not f.get("ai_analysis")]
+    analyzed_now = len(analyzed_map)
+    total_count = len(findings)
+    done_count = total_count - len(remaining_pending)
+
+    if a.get("status") in ("completed", "partial"):
+        msg = f"Assessment complete. {total_count} findings evaluated (Score: {a.get('security_score', 100)}/100). (AI analyzed {done_count}/{total_count} findings.)"
+        update_assessment_status(
+            assessment_id,
+            status=a["status"],
+            progress=100,
+            stage_message=msg,
+            error_message=a.get("error_message", ""),
+        )
+
+    return {
+        "assessment_id": assessment_id,
+        "status": "completed",
+        "analyzed_count": analyzed_now,
+        "pending_count": len(remaining_pending),
+        "message": f"AI analysis completed for {analyzed_now} pending finding(s).",
     }
 
 ALLOWED_REVIEW_STATUSES = {"Open", "In Progress", "Awaiting Verification", "Fixed", "Accepted Risk", "False Positive"}

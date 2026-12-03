@@ -257,8 +257,20 @@ export const api = {
 
   getFinding: (id: string) => request<Finding>(`/findings/${id}`),
 
-  analyzeFinding: (id: string) =>
-    request<{ finding_id: string; status: string; analysis: AIAnalysis }>(`/findings/${id}/analyze`, {
+  analyzeFinding: (id: string, force = false) =>
+    request<{ finding_id: string; status: string; analysis: AIAnalysis }>(
+      `/findings/${id}/analyze${force ? "?force=true" : ""}`,
+      { method: "POST" }
+    ),
+
+  retryPendingAI: (assessmentId: string) =>
+    request<{
+      assessment_id: string;
+      status: string;
+      analyzed_count: number;
+      pending_count: number;
+      message: string;
+    }>(`/assessments/${assessmentId}/analyze-pending`, {
       method: "POST",
     }),
 

@@ -1220,6 +1220,9 @@ function ScanProgress({
   const [assessment, setAssessment] = useState<Assessment | null>(null);
   const [error, setError] = useState("");
   const [cancelling, setCancelling] = useState(false);
+  const [retryingAi, setRetryingAi] = useState(false);
+  const [aiRetryMsg, setAiRetryMsg] = useState("");
+  const [aiRetryError, setAiRetryError] = useState("");
   const pollTimerRef = useRef<number | null>(null);
 
   const fetchStatus = useCallback(async () => {
@@ -1233,6 +1236,22 @@ function ScanProgress({
       setError(err instanceof Error ? err.message : "Failed to poll assessment status");
     }
   }, [assessmentId]);
+
+  const handleRetryPendingAI = async () => {
+    if (retryingAi) return;
+    try {
+      setRetryingAi(true);
+      setAiRetryError("");
+      setAiRetryMsg("");
+      const res = await api.retryPendingAI(assessmentId);
+      setAiRetryMsg(res.message);
+      await fetchStatus();
+    } catch (err: unknown) {
+      setAiRetryError(err instanceof Error ? err.message : "AI analysis is temporarily unavailable due to API usage limits.");
+    } finally {
+      setRetryingAi(false);
+    }
+  };
 
   const handleCancelAssessment = async () => {
     if (cancelling) return;
@@ -1398,6 +1417,11 @@ function ScanProgress({
             {isCompleted && (
               <>
                 <Button onClick={() => openResults(assessmentId)}><Icon name="arrow" size={14}/> View Findings ({assessment?.findings_count || 0})</Button>
+                {(assessment?.findings_count || 0) > (assessment?.ai_analyzed_count ?? 0) && (
+                  <Button variant="secondary" onClick={handleRetryPendingAI} disabled={retryingAi}>
+                    <Icon name="sparkles" size={14}/> {retryingAi ? "Retrying AI…" : "Retry Pending AI Analysis"}
+                  </Button>
+                )}
                 <a
                   href={api.getReportPdfUrl(assessmentId)}
                   target="_blank"
@@ -1411,6 +1435,14 @@ function ScanProgress({
             )}
             <Button variant="ghost" onClick={() => navigate("Dashboard")}>Return to Dashboard</Button>
           </div>
+          {aiRetryMsg && (
+            <p style={{ fontSize: "12px", color: "var(--accent, #56725b)", marginTop: "10px" }}>{aiRetryMsg}</p>
+          )}
+          {aiRetryError && (
+            <div className="import-error-banner" style={{ marginTop: "12px" }}>
+              <Icon name="alert"/><div><strong>AI Analysis Temporarily Unavailable</strong><p>{aiRetryError}</p></div>
+            </div>
+          )}
         </aside>
       </div>
     </>
@@ -1434,6 +1466,9 @@ function FindingsExplorer({
   const [priorityFilter, setPriorityFilter] = useState("All");
   const [scannerFilter, setScannerFilter] = useState("All");
   const [page, setPage] = useState(1);
+  const [retryingAi, setRetryingAi] = useState(false);
+  const [aiRetryMsg, setAiRetryMsg] = useState("");
+  const [aiRetryError, setAiRetryError] = useState("");
 
   const loadFindings = useCallback(async () => {
     try {
@@ -1446,6 +1481,22 @@ function FindingsExplorer({
       setLoading(false);
     }
   }, [initialAssessmentId]);
+
+  const handleRetryPendingForAssessment = async () => {
+    if (!initialAssessmentId || retryingAi) return;
+    try {
+      setRetryingAi(true);
+      setAiRetryError("");
+      setAiRetryMsg("");
+      const res = await api.retryPendingAI(initialAssessmentId);
+      setAiRetryMsg(res.message);
+      await loadFindings();
+    } catch (err: unknown) {
+      setAiRetryError(err instanceof Error ? err.message : "AI analysis is temporarily unavailable due to API usage limits.");
+    } finally {
+      setRetryingAi(false);
+    }
+  };
 
   useEffect(() => {
     loadFindings();
@@ -1466,6 +1517,8 @@ function FindingsExplorer({
   const pages = Math.max(1, Math.ceil(filtered.length / perPage));
   const visible = filtered.slice((page - 1) * perPage, page * perPage);
 
+  const pendingAiCount = findings.filter(f => !f.ai_analysis).length;
+
   return (
     <>
       <section className="page-heading findings-heading">
@@ -1475,6 +1528,24 @@ function FindingsExplorer({
           <p>Review and remediate security issues identified across your authorized targets.</p>
         </div>
       </section>
+
+      {initialAssessmentId && pendingAiCount > 0 && (
+        <div className="import-error-banner" style={{ marginBottom: "16px" }}>
+          <Icon name="sparkles"/>
+          <div>
+            <strong>{pendingAiCount} finding(s) saved without AI explanation</strong>
+            <p>{aiRetryError || "All genuine scanner findings are preserved. You can retry AI analysis without repeating the scan."}</p>
+          </div>
+          <Button variant="secondary" onClick={handleRetryPendingForAssessment} disabled={retryingAi}>
+            <Icon name="refresh" size={14}/> {retryingAi ? "Retrying…" : "Retry Pending AI"}
+          </Button>
+        </div>
+      )}
+      {aiRetryMsg && (
+        <div className="panel" style={{ padding: "12px 16px", marginBottom: "16px" }}>
+          <strong style={{ fontSize: "13px" }}>{aiRetryMsg}</strong>
+        </div>
+      )}
 
       {/* Summary Strip */}
       <section className="summary-strip">
@@ -1648,12 +1719,12 @@ function FindingDetails({
     loadFinding();
   }, [loadFinding]);
 
-  const handleTriggerAI = async () => {
+  const handleTriggerAI = async (force = false) => {
     if (!finding || analyzing) return;
     try {
       setAnalyzing(true);
       setAiError("");
-      const result = await api.analyzeFinding(finding.id);
+      const result = await api.analyzeFinding(finding.id, force);
       // Update the finding in-place with the returned analysis so we don't
       // need a full reload — but also reload to pick up any other DB changes.
       if (result?.analysis) {
@@ -1662,7 +1733,7 @@ function FindingDetails({
         await loadFinding();
       }
     } catch (err: unknown) {
-      setAiError(err instanceof Error ? err.message : "Unable to generate the explanation. Please try again.");
+      setAiError(err instanceof Error ? err.message : "AI analysis is temporarily unavailable due to API usage limits. Your scanner finding remains preserved.");
     } finally {
       setAnalyzing(false);
     }
@@ -1768,7 +1839,7 @@ function FindingDetails({
               <span>02</span>
               <div><p className="eyebrow">AI-Generated Interpretation (Requires Human Review)</p><h2>Plain-English Explanation</h2></div>
               {!ai && (
-                <Button variant="secondary" onClick={handleTriggerAI} disabled={analyzing}>
+                <Button variant="secondary" onClick={() => handleTriggerAI(false)} disabled={analyzing}>
                   <Icon name="sparkles" size={14}/> {analyzing ? "Analyzing…" : "Run AI Analysis"}
                 </Button>
               )}
@@ -1779,10 +1850,10 @@ function FindingDetails({
               <div className="import-error-banner" style={{ marginBottom: "16px" }}>
                 <Icon name="alert"/>
                 <div>
-                  <strong>Analysis failed</strong>
+                  <strong>AI analysis temporarily unavailable</strong>
                   <p>{aiError}</p>
                 </div>
-                <Button variant="ghost" onClick={handleTriggerAI} disabled={analyzing}>
+                <Button variant="ghost" onClick={() => handleTriggerAI(false)} disabled={analyzing}>
                   <Icon name="refresh" size={14}/> Retry
                 </Button>
               </div>
@@ -1819,15 +1890,15 @@ function FindingDetails({
                   )}
                 </div>
                 <div style={{ marginTop: "16px", textAlign: "right" }}>
-                  <Button variant="ghost" onClick={handleTriggerAI} disabled={analyzing}>
+                  <Button variant="ghost" onClick={() => handleTriggerAI(true)} disabled={analyzing}>
                     <Icon name="refresh" size={14}/> Regenerate
                   </Button>
                 </div>
               </>
             ) : !analyzing && (
               <div style={{ padding: "24px", textAlign: "center", color: "var(--muted)" }}>
-                <p>AI explanation has not been run for this finding yet.</p>
-                <Button onClick={handleTriggerAI} disabled={analyzing}>
+                <p>AI explanation has not been run for this finding yet. Genuine scanner evidence above is preserved.</p>
+                <Button onClick={() => handleTriggerAI(false)} disabled={analyzing}>
                   <Icon name="sparkles" size={15}/> Analyze with SENTRA AI
                 </Button>
               </div>

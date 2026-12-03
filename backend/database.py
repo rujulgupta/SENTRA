@@ -90,6 +90,7 @@ def init_db():
             confidence REAL DEFAULT 0.5,
             next_action TEXT DEFAULT 'REVIEW',
             model_used TEXT DEFAULT '',
+            evidence_hash TEXT DEFAULT '',
             created_at TEXT NOT NULL,
             FOREIGN KEY(finding_id) REFERENCES findings(id) ON DELETE CASCADE
         );
@@ -99,10 +100,14 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_findings_priority ON findings(sentra_priority);
         CREATE INDEX IF NOT EXISTS idx_ai_finding ON ai_analyses(finding_id);
         """)
-        # Safe schema migration for existing SQLite databases missing activity_logs
+        # Safe schema migrations for existing SQLite databases
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(assessments)").fetchall()}
         if "activity_logs" not in cols:
             conn.execute("ALTER TABLE assessments ADD COLUMN activity_logs TEXT DEFAULT '[]'")
+        ai_cols = {row["name"] for row in conn.execute("PRAGMA table_info(ai_analyses)").fetchall()}
+        if "evidence_hash" not in ai_cols:
+            conn.execute("ALTER TABLE ai_analyses ADD COLUMN evidence_hash TEXT DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_evidence_hash ON ai_analyses(evidence_hash)")
 
 # Helper queries
 def create_assessment(data: Dict[str, Any]) -> str:
@@ -320,20 +325,38 @@ def get_finding(finding_id: str) -> Optional[Dict[str, Any]]:
         """, (finding_id,)).fetchone()
         return _nest_ai_analysis(dict(row)) if row else None
 
+def find_cached_ai_analysis(evidence_hash: str) -> Optional[Dict[str, Any]]:
+    """Look up a previously stored real Gemini AI analysis matching the same finding fingerprint."""
+    if not evidence_hash:
+        return None
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM ai_analyses
+            WHERE evidence_hash = ?
+              AND model_used != ''
+              AND model_used != 'sentra-deterministic-engine'
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (evidence_hash,),
+        ).fetchone()
+        return dict(row) if row else None
+
 def insert_ai_analysis(data: Dict[str, Any]):
     with db_session() as conn:
         conn.execute("""
             INSERT OR REPLACE INTO ai_analyses (
                 id, finding_id, explanation, impact, reason_for_priority,
                 remediation, verification_guidance, confidence, next_action,
-                model_used, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                model_used, evidence_hash, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             data["id"], data["finding_id"], data["explanation"], data["impact"],
             data.get("reason_for_priority", ""), data["remediation"],
             data.get("verification_guidance", ""), data.get("confidence", 0.5),
             data.get("next_action", "REVIEW"), data.get("model_used", config.GEMINI_MODEL),
-            data["created_at"]
+            data.get("evidence_hash", ""), data["created_at"]
         ))
 
 def update_finding_review(finding_id: str, review_status: str):

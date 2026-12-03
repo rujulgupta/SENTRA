@@ -174,3 +174,107 @@ def test_scan_preserves_findings_when_ai_unavailable(monkeypatch):
         assert f[0]["ai_analysis"] is None
     finally:
         database.delete_assessment(aid)
+
+def test_partial_assessment_and_retry_pending_ai(monkeypatch):
+    import asyncio
+    from datetime import datetime, timezone
+    import database
+    from engine import job_runner, ai_analyzer
+    from scanners.nuclei_scanner import NucleiExecutionError
+
+    aid = "SNT-A-PARTIAL1"
+    now = datetime.now(timezone.utc).isoformat()
+    database.create_assessment({
+        "id": aid,
+        "name": "Partial & Retry Pending Test",
+        "target": "http://127.0.0.1:8000",
+        "normalized_host": "127.0.0.1",
+        "normalized_url": "http://127.0.0.1:8000",
+        "target_type": "url",
+        "scan_profile": "comprehensive",
+        "status": "queued",
+        "stage_message": "Queued",
+        "progress": 5,
+        "created_at": now,
+        "started_at": now,
+    })
+    try:
+        mock_finding = {
+            "id": "SNT-NMAP-PART-8000",
+            "assessment_id": aid,
+            "title": "Open Service Detected on Port 8000 (http)",
+            "description": "Local HTTP server",
+            "source_scanner": "Nmap",
+            "check_id": "nmap:service/http",
+            "cve_id": "",
+            "original_severity": "Low",
+            "sentra_priority": "Low",
+            "host": "127.0.0.1",
+            "port": "8000",
+            "protocol": "tcp",
+            "service": "http",
+            "evidence": "8000/tcp open http-unique-partial-test",
+            "raw_output": "8000/tcp open http",
+            "remediation": "Verify binding",
+            "confidence": 1.0,
+            "evidence_status": "Supported",
+            "review_status": "Open",
+            "created_at": now,
+        }
+        monkeypatch.setattr(job_runner, "run_nmap_scan", lambda _aid, _host: [mock_finding])
+        def fail_nuclei(_aid, _url):
+            raise NucleiExecutionError("Simulated web timeout")
+        monkeypatch.setattr(job_runner, "run_nuclei_scan", fail_nuclei)
+        monkeypatch.setattr(job_runner.config, "GEMINI_API_KEY", "test-key")
+
+        def raise_rate_limit(findings, force_refresh=False):
+            raise ai_analyzer.AIProviderUnavailableError("rate_limited", "Gemini API rate limit reached", retry_after_seconds=30)
+
+        monkeypatch.setattr(job_runner, "analyze_findings_batch_with_ai", raise_rate_limit)
+
+        asyncio.run(job_runner.execute_scan_job(aid))
+
+        a = client.get(f"/api/assessments/{aid}").json()
+        assert a["status"] == "partial"
+        assert a["findings_count"] == 1
+        assert a["ai_analyzed_count"] == 0
+
+        # Retry pending while still rate-limited -> returns HTTP 429 without fabricating AI
+        import app as sentra_app
+        monkeypatch.setattr(sentra_app, "analyze_findings_batch_with_ai", raise_rate_limit)
+        r429 = client.post(f"/api/assessments/{aid}/analyze-pending")
+        assert r429.status_code == 429
+        assert r429.headers.get("Retry-After") == "30"
+
+        # Now retry pending when Gemini recovers -> completes without re-running scanners
+        def succeed_batch(findings, force_refresh=False):
+            out = {}
+            for item in findings:
+                rec = {
+                    "id": "AI-RETRY1",
+                    "finding_id": item["id"],
+                    "explanation": "Verified local HTTP service.",
+                    "impact": "Local only unless exposed externally.",
+                    "reason_for_priority": "Low local priority.",
+                    "remediation": "Bind to 127.0.0.1.",
+                    "verification_guidance": "Confirm local binding.",
+                    "confidence": 0.9,
+                    "next_action": "HUMAN_VERIFICATION_REQUIRED",
+                    "model_used": "gemini-3.5-flash-lite",
+                    "evidence_hash": "hash-partial-test",
+                    "created_at": now,
+                }
+                database.insert_ai_analysis(rec)
+                out[item["id"]] = rec
+            return out
+
+        monkeypatch.setattr(sentra_app, "analyze_findings_batch_with_ai", succeed_batch)
+        r200 = client.post(f"/api/assessments/{aid}/analyze-pending")
+        assert r200.status_code == 200
+        assert r200.json()["analyzed_count"] == 1
+        assert r200.json()["pending_count"] == 0
+
+        a_after = client.get(f"/api/assessments/{aid}").json()
+        assert a_after["ai_analyzed_count"] == 1
+    finally:
+        database.delete_assessment(aid)

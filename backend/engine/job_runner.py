@@ -10,8 +10,14 @@ from database import (
 )
 from scanners.nmap_scanner import run_nmap_scan, ScannerExecutionError, ScannerNotAvailableError
 from scanners.nuclei_scanner import run_nuclei_scan, NucleiExecutionError, NucleiNotAvailableError
-from engine.prioritizer import prioritize_finding, calculate_assessment_summary
-from engine.ai_analyzer import analyze_finding_with_ai
+from engine.prioritizer import prioritize_finding, calculate_assessment_summary, classify_finding
+from engine.ai_analyzer import (
+    analyze_findings_batch_with_ai,
+    compute_finding_cache_key,
+    AIProviderUnavailableError,
+    MAX_BATCH_FINDINGS,
+)
+from database import find_cached_ai_analysis
 
 logger = logging.getLogger(__name__)
 
@@ -140,46 +146,68 @@ async def execute_scan_job(assessment_id: str):
         counts, score = calculate_assessment_summary(prioritized_findings)
         update_assessment_summary(assessment_id, counts, score)
 
-        # Stage 5: Automatic AI Explanation & Remediation (if findings exist)
-        ai_failed_count = 0
+        # Stage 5: Automatic AI Explanation & Remediation (cached + batched, significant findings prioritized)
         ai_completed_count = 0
+        ai_unavailable_msg = ""
         total_findings = len(prioritized_findings)
         if prioritized_findings:
-            if config.GEMINI_API_KEY:
+            # Put actionable/significant findings before pure Informational Observations
+            ordered_for_ai = sorted(
+                prioritized_findings,
+                key=lambda item: (
+                    0 if (item.get("classification") != "Informational Observation" or item.get("sentra_priority") != "Informational") else 1,
+                    -int(item.get("priority_score", 0)),
+                ),
+            )
+            significant = [
+                f for f in ordered_for_ai
+                if f.get("classification") != "Informational Observation" or f.get("sentra_priority") != "Informational"
+            ]
+            informational = [f for f in ordered_for_ai if f not in significant]
+
+            # Count how many are already cached (free, 0 API requests)
+            uncached_sig = [f for f in significant if not find_cached_ai_analysis(compute_finding_cache_key(f))]
+            uncached_info = [f for f in informational if not find_cached_ai_analysis(compute_finding_cache_key(f))]
+
+            # Include informational observations in the batch only if they fit alongside uncached significant findings in 1 request
+            if len(uncached_sig) + len(uncached_info) <= MAX_BATCH_FINDINGS:
+                to_analyze = ordered_for_ai
+            else:
+                # Reuse cached informational analyses + batch-analyze uncached significant findings first
+                cached_info = [f for f in informational if f not in uncached_info]
+                to_analyze = significant + cached_info
+
+            if config.GEMINI_API_KEY or any(find_cached_ai_analysis(compute_finding_cache_key(f)) for f in ordered_for_ai):
                 update_assessment_status(
                     assessment_id,
                     status="analyzing",
-                    progress=85,
-                    stage_message=f"Analyzing findings with AI (0/{total_findings} completed)..."
+                    progress=90,
+                    stage_message=f"Analyzing {len(to_analyze)} prioritized finding(s) with AI (reusing cached explanations where unchanged)..."
                 )
                 loop = asyncio.get_running_loop()
-                for idx, finding in enumerate(prioritized_findings, start=1):
-                    if _is_cancelled(assessment_id):
-                        raise asyncio.CancelledError()
-                    try:
-                        await loop.run_in_executor(None, analyze_finding_with_ai, finding)
-                        ai_completed_count += 1
-                    except Exception as ai_exc:
-                        ai_failed_count += 1
-                        logger.warning("Skipping auto-AI analysis for %s: %s", finding.get("id"), ai_exc)
-                    step_progress = 85 + int((idx / total_findings) * 13)
-                    update_assessment_status(
-                        assessment_id,
-                        status="analyzing",
-                        progress=min(98, step_progress),
-                        stage_message=f"Analyzing findings with AI ({ai_completed_count}/{total_findings} completed)..."
-                    )
+                try:
+                    analyzed_map = await loop.run_in_executor(None, analyze_findings_batch_with_ai, to_analyze)
+                    ai_completed_count = len(analyzed_map)
+                except AIProviderUnavailableError as ai_exc:
+                    logger.warning("Auto-AI analysis paused for %s (%s): %s", assessment_id, ai_exc.reason_code, ai_exc)
+                    ai_unavailable_msg = str(ai_exc)
+                except Exception as ai_exc:
+                    logger.warning("Auto-AI analysis error for %s: %s", assessment_id, ai_exc)
+                    ai_unavailable_msg = "AI explanation service was temporarily unavailable."
             else:
                 logger.info("GEMINI_API_KEY not configured; retaining scanner findings without AI analysis.")
+                ai_unavailable_msg = "Gemini API key not configured."
 
         # Final Status determination
+        pending_count = max(0, total_findings - ai_completed_count)
         ai_note = ""
-        if prioritized_findings and not config.GEMINI_API_KEY:
-            ai_note = " (AI analysis skipped: Gemini API key not configured; scanner findings preserved.)"
-        elif ai_failed_count:
-            ai_note = f" ({ai_completed_count}/{total_findings} AI-analyzed; {ai_failed_count} genuine scanner finding(s) preserved without AI because the AI service was unavailable.)"
-        elif prioritized_findings:
-            ai_note = f" (AI analyzed {ai_completed_count}/{total_findings} findings.)"
+        if prioritized_findings:
+            if ai_unavailable_msg and ai_completed_count == 0:
+                ai_note = f" (Scanner findings preserved; AI analysis pending: {ai_unavailable_msg})"
+            elif pending_count > 0:
+                ai_note = f" ({ai_completed_count}/{total_findings} AI-analyzed; {pending_count} pending—use 'Retry Pending AI' without re-scanning.)"
+            else:
+                ai_note = f" (AI analyzed {ai_completed_count}/{total_findings} findings.)"
 
         if not findings and errors:
             final_status = "failed"
